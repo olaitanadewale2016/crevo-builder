@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"crevo-builder/internal/client"
@@ -314,94 +313,51 @@ func prepareImageAttachments(ctx context.Context, raw []models.ImageAttachment, 
 	if len(raw) == 0 {
 		return nil
 	}
-	const maxImages = 20
-	const maxBytes = 5 * 1024 * 1024
-	const maxTotalBase64Bytes = 36 * 1024 * 1024
-	const maxConcurrentDownloads = 6
+	const maxImages = 6
+	const maxBytes = 4 * 1024 * 1024
+	httpClient := &http.Client{Timeout: 10 * time.Second}
 
-	candidates := make([]models.ImageAttachment, 0, len(raw))
+	result := make([]models.ImageAttachment, 0, len(raw))
 	for _, img := range raw {
-		if len(candidates) >= maxImages {
+		if len(result) >= maxImages {
 			break
 		}
 		mime := normalizeRasterImageMime(img.MimeType)
 		if mime == "" {
 			continue
 		}
-		img.MimeType = mime
-		img.DataBase64 = strings.TrimSpace(img.DataBase64)
-		candidates = append(candidates, img)
-	}
-	if len(candidates) == 0 {
-		return nil
-	}
-
-	httpClient := &http.Client{Timeout: 12 * time.Second}
-	resolved := make([]*models.ImageAttachment, len(candidates))
-	sem := make(chan struct{}, maxConcurrentDownloads)
-	var wg sync.WaitGroup
-
-	for idx, img := range candidates {
-		if img.DataBase64 != "" {
-			item := img
-			resolved[idx] = &item
-			continue
-		}
-		if !isPublicRemoteHTTPURL(img.URL) {
-			continue
-		}
-		wg.Add(1)
-		go func(i int, target models.ImageAttachment) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
-
-			reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-			defer cancel()
-
-			req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, target.URL, nil)
-			if reqErr != nil {
-				return
-			}
-			req.Header.Set("User-Agent", models.HTTPUserAgent)
-			resp, doErr := httpClient.Do(req)
-			if doErr != nil {
-				if logger != nil {
-					logger.WithError(doErr).Debugf("Failed to download attached image URL %s", target.URL)
+		dataB64 := strings.TrimSpace(img.DataBase64)
+		if dataB64 == "" && isPublicRemoteHTTPURL(img.URL) {
+			reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, img.URL, nil)
+			if reqErr == nil {
+				req.Header.Set("User-Agent", models.HTTPUserAgent)
+				resp, doErr := httpClient.Do(req)
+				if doErr == nil {
+					if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+						body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+						if readErr == nil && len(body) > 0 && len(body) <= maxBytes {
+							dataB64 = base64.StdEncoding.EncodeToString(body)
+						}
+					}
+					resp.Body.Close()
+				} else if logger != nil {
+					logger.WithError(doErr).Debugf("Failed to download attached image URL %s", img.URL)
 				}
-				return
 			}
-			defer resp.Body.Close()
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				return
-			}
-			body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-			if readErr != nil || len(body) == 0 || len(body) > maxBytes {
-				return
-			}
-			target.DataBase64 = base64.StdEncoding.EncodeToString(body)
-			resolved[i] = &target
-		}(idx, img)
-	}
-	wg.Wait()
-
-	result := make([]models.ImageAttachment, 0, len(candidates))
-	totalBase64Bytes := 0
-	for _, item := range resolved {
-		if item == nil || item.DataBase64 == "" {
+			cancel()
+		}
+		if dataB64 == "" {
 			continue
 		}
-		if totalBase64Bytes+len(item.DataBase64) > maxTotalBase64Bytes && len(result) > 0 {
-			continue
-		}
-		totalBase64Bytes += len(item.DataBase64)
-		result = append(result, *item)
+		result = append(result, models.ImageAttachment{
+			Filename:   img.Filename,
+			MimeType:   mime,
+			URL:        img.URL,
+			DataBase64: dataB64,
+		})
 	}
-	return optimizeVisionImages(result, defaultVisionTotalBase64Budget)
+	return result
 }
 
 // Run executes the agent loop for a session
@@ -691,8 +647,6 @@ func (r *Runner) RunWithImages(ctx context.Context, session *Session, goal strin
 		Content: goal,
 		Images:  visionImages,
 	})
-	visionCompactedOnRetry := false
-	visionImagesPruned := false
 
 	sessionCaps := session.GetProjectCapabilities()
 	toolFilterOpts := ToolFilterOptions{
@@ -770,49 +724,11 @@ func (r *Runner) RunWithImages(ctx context.Context, session *Session, goal strin
 			"messages":   len(messages),
 		}).Debug("Calling AI provider")
 
-		// Prune raw base64 images from the user turn once the AI has completed its initial visual
-		// planning/code-writing turns (keeps full prompt, image URLs, and Visual Design Blueprint)
-		// so multi-turn builds do not resend up to 20 base64 images on every tool-call iteration.
-		if !visionImagesPruned && messagesHaveImages(messages) {
-			hasCodeWrites := r.executor != nil && r.executor.HasCodeChanges()
-			if iterationsRun >= 3 || (iterationsRun >= 2 && hasCodeWrites) {
-				clearMessageImages(messages)
-				visionImagesPruned = true
-				r.logger.WithFields(logrus.Fields{
-					"session_id": session.ID,
-					"iteration":  iterationsRun,
-				}).Debug("Pruned raw reference images from message history after initial visual turns")
-			}
-		}
-
 		// Send thinking event at start to begin frontend timer
 		streamer.SendThinking("", iterationsRun)
 
 		// Call AI
 		response, err := provider.Chat(ctx, messages, tools)
-		if err != nil && messagesHaveImages(messages) && isPromptPayloadTooLargeError(err.Error()) {
-			if !visionCompactedOnRetry {
-				visionCompactedOnRetry = true
-				compactCount, compactBytes := compactMessageImages(messages)
-				r.logger.WithFields(logrus.Fields{
-					"session_id":     session.ID,
-					"iteration":      iterationsRun,
-					"compact_images": compactCount,
-					"base64_bytes":   compactBytes,
-				}).Warn("Provider rejected oversized vision payload; retrying with compact reference images")
-				streamer.SendAction("Optimizing", "reference images for AI provider limit", "", "reading")
-				response, err = provider.Chat(ctx, messages, tools)
-			}
-			if err != nil && !visionImagesPruned && isPromptPayloadTooLargeError(err.Error()) {
-				visionImagesPruned = true
-				clearMessageImages(messages)
-				r.logger.WithFields(logrus.Fields{
-					"session_id": session.ID,
-					"iteration":  iterationsRun,
-				}).Warn("Compact vision payload still exceeded provider limit; retrying with image URLs and blueprint text")
-				response, err = provider.Chat(ctx, messages, tools)
-			}
-		}
 		if err != nil {
 			// Treat as user cancellation ONLY when parent session ctx was cancelled (Stop / shutdown),
 			// never when an individual provider HTTP call timed out (DeadlineExceeded).
