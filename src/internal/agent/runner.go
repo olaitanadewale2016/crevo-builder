@@ -1251,9 +1251,25 @@ func (r *Runner) RunWithImages(ctx context.Context, session *Session, goal strin
 				streamer.SendPlan(summary, steps, deps, risks)
 			}
 
-			// Send human-friendly action event
+			// Send human-friendly action event (include target file paths in details for multi-file writes)
 			action, target, category := getActionDescription(toolCall.Name, toolCall.Arguments)
-			streamer.SendAction(action, target, "", category)
+			actionDetails := ""
+			if toolCall.Name == "writeFiles" {
+				if filesRaw, ok := toolCall.Arguments["files"].([]interface{}); ok && len(filesRaw) > 0 {
+					var filePaths []string
+					for _, item := range filesRaw {
+						if m, ok := item.(map[string]interface{}); ok {
+							if p, ok := m["path"].(string); ok && strings.TrimSpace(p) != "" {
+								filePaths = append(filePaths, strings.TrimSpace(p))
+							}
+						}
+					}
+					if len(filePaths) > 0 {
+						actionDetails = strings.Join(filePaths, ", ")
+					}
+				}
+			}
+			streamer.SendAction(action, target, actionDetails, category)
 
 			// Log tool arguments
 			r.logger.WithFields(logrus.Fields{
