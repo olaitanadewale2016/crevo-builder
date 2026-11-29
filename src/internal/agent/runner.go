@@ -401,7 +401,7 @@ func prepareImageAttachments(ctx context.Context, raw []models.ImageAttachment, 
 		totalBase64Bytes += len(item.DataBase64)
 		result = append(result, *item)
 	}
-	return result
+	return optimizeVisionImages(result, defaultVisionTotalBase64Budget)
 }
 
 // Run executes the agent loop for a session
@@ -691,6 +691,8 @@ func (r *Runner) RunWithImages(ctx context.Context, session *Session, goal strin
 		Content: goal,
 		Images:  visionImages,
 	})
+	visionCompactedOnRetry := false
+	visionImagesPruned := false
 
 	sessionCaps := session.GetProjectCapabilities()
 	toolFilterOpts := ToolFilterOptions{
@@ -768,11 +770,49 @@ func (r *Runner) RunWithImages(ctx context.Context, session *Session, goal strin
 			"messages":   len(messages),
 		}).Debug("Calling AI provider")
 
+		// Prune raw base64 images from the user turn once the AI has completed its initial visual
+		// planning/code-writing turns (keeps full prompt, image URLs, and Visual Design Blueprint)
+		// so multi-turn builds do not resend up to 20 base64 images on every tool-call iteration.
+		if !visionImagesPruned && messagesHaveImages(messages) {
+			hasCodeWrites := r.executor != nil && r.executor.HasCodeChanges()
+			if iterationsRun >= 3 || (iterationsRun >= 2 && hasCodeWrites) {
+				clearMessageImages(messages)
+				visionImagesPruned = true
+				r.logger.WithFields(logrus.Fields{
+					"session_id": session.ID,
+					"iteration":  iterationsRun,
+				}).Debug("Pruned raw reference images from message history after initial visual turns")
+			}
+		}
+
 		// Send thinking event at start to begin frontend timer
 		streamer.SendThinking("", iterationsRun)
 
 		// Call AI
 		response, err := provider.Chat(ctx, messages, tools)
+		if err != nil && messagesHaveImages(messages) && isPromptPayloadTooLargeError(err.Error()) {
+			if !visionCompactedOnRetry {
+				visionCompactedOnRetry = true
+				compactCount, compactBytes := compactMessageImages(messages)
+				r.logger.WithFields(logrus.Fields{
+					"session_id":     session.ID,
+					"iteration":      iterationsRun,
+					"compact_images": compactCount,
+					"base64_bytes":   compactBytes,
+				}).Warn("Provider rejected oversized vision payload; retrying with compact reference images")
+				streamer.SendAction("Optimizing", "reference images for AI provider limit", "", "reading")
+				response, err = provider.Chat(ctx, messages, tools)
+			}
+			if err != nil && !visionImagesPruned && isPromptPayloadTooLargeError(err.Error()) {
+				visionImagesPruned = true
+				clearMessageImages(messages)
+				r.logger.WithFields(logrus.Fields{
+					"session_id": session.ID,
+					"iteration":  iterationsRun,
+				}).Warn("Compact vision payload still exceeded provider limit; retrying with image URLs and blueprint text")
+				response, err = provider.Chat(ctx, messages, tools)
+			}
+		}
 		if err != nil {
 			// Treat as user cancellation ONLY when parent session ctx was cancelled (Stop / shutdown),
 			// never when an individual provider HTTP call timed out (DeadlineExceeded).
