@@ -29,7 +29,7 @@ func (s *Server) SetupRouter() *gin.Engine {
 	// API routes (auth required)
 	api := r.Group("/api")
 	api.Use(ServerKeyAuth(s.serverKey))
-	api.Use(RequestSizeLimit(5 * 1024 * 1024)) // 5MB request body limit
+	api.Use(RequestSizeLimit(64 * 1024 * 1024)) // 64MB request body limit (supports up to 20 reference images)
 	{
 		// Session management
 		api.POST("/run", s.handleRun)

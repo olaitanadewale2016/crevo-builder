@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"crevo-builder/internal/client"
@@ -313,49 +314,92 @@ func prepareImageAttachments(ctx context.Context, raw []models.ImageAttachment, 
 	if len(raw) == 0 {
 		return nil
 	}
-	const maxImages = 6
-	const maxBytes = 4 * 1024 * 1024
-	httpClient := &http.Client{Timeout: 10 * time.Second}
+	const maxImages = 20
+	const maxBytes = 5 * 1024 * 1024
+	const maxTotalBase64Bytes = 36 * 1024 * 1024
+	const maxConcurrentDownloads = 6
 
-	result := make([]models.ImageAttachment, 0, len(raw))
+	candidates := make([]models.ImageAttachment, 0, len(raw))
 	for _, img := range raw {
-		if len(result) >= maxImages {
+		if len(candidates) >= maxImages {
 			break
 		}
 		mime := normalizeRasterImageMime(img.MimeType)
 		if mime == "" {
 			continue
 		}
-		dataB64 := strings.TrimSpace(img.DataBase64)
-		if dataB64 == "" && isPublicRemoteHTTPURL(img.URL) {
-			reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, img.URL, nil)
-			if reqErr == nil {
-				req.Header.Set("User-Agent", models.HTTPUserAgent)
-				resp, doErr := httpClient.Do(req)
-				if doErr == nil {
-					if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-						body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-						if readErr == nil && len(body) > 0 && len(body) <= maxBytes {
-							dataB64 = base64.StdEncoding.EncodeToString(body)
-						}
-					}
-					resp.Body.Close()
-				} else if logger != nil {
-					logger.WithError(doErr).Debugf("Failed to download attached image URL %s", img.URL)
-				}
-			}
-			cancel()
-		}
-		if dataB64 == "" {
+		img.MimeType = mime
+		img.DataBase64 = strings.TrimSpace(img.DataBase64)
+		candidates = append(candidates, img)
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	httpClient := &http.Client{Timeout: 12 * time.Second}
+	resolved := make([]*models.ImageAttachment, len(candidates))
+	sem := make(chan struct{}, maxConcurrentDownloads)
+	var wg sync.WaitGroup
+
+	for idx, img := range candidates {
+		if img.DataBase64 != "" {
+			item := img
+			resolved[idx] = &item
 			continue
 		}
-		result = append(result, models.ImageAttachment{
-			Filename:   img.Filename,
-			MimeType:   mime,
-			URL:        img.URL,
-			DataBase64: dataB64,
-		})
+		if !isPublicRemoteHTTPURL(img.URL) {
+			continue
+		}
+		wg.Add(1)
+		go func(i int, target models.ImageAttachment) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+
+			reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			defer cancel()
+
+			req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, target.URL, nil)
+			if reqErr != nil {
+				return
+			}
+			req.Header.Set("User-Agent", models.HTTPUserAgent)
+			resp, doErr := httpClient.Do(req)
+			if doErr != nil {
+				if logger != nil {
+					logger.WithError(doErr).Debugf("Failed to download attached image URL %s", target.URL)
+				}
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return
+			}
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+			if readErr != nil || len(body) == 0 || len(body) > maxBytes {
+				return
+			}
+			target.DataBase64 = base64.StdEncoding.EncodeToString(body)
+			resolved[i] = &target
+		}(idx, img)
+	}
+	wg.Wait()
+
+	result := make([]models.ImageAttachment, 0, len(candidates))
+	totalBase64Bytes := 0
+	for _, item := range resolved {
+		if item == nil || item.DataBase64 == "" {
+			continue
+		}
+		if totalBase64Bytes+len(item.DataBase64) > maxTotalBase64Bytes && len(result) > 0 {
+			continue
+		}
+		totalBase64Bytes += len(item.DataBase64)
+		result = append(result, *item)
 	}
 	return result
 }
