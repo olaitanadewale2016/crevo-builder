@@ -14,7 +14,7 @@ import (
 	"crevo-builder/internal/logging"
 )
 
-const version = "1.0.6"
+const version = "1.0.7"
 
 func main() {
 	// Tune Go runtime memory & GC for low-memory environments (e.g. Render 512MB free tier)

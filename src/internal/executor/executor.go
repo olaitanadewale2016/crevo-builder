@@ -932,6 +932,17 @@ func generateThemeCSSBlock(vars map[string]string) string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
+// isStarterTemplateContent returns true when the given file content is the unedited starter
+// template placeholder — either the legacy "Welcome to Your Website" string or the current
+// "IMPORTANT FOR AI" / "HOME PAGE - Main App Entry Point" comment block that the template ships with.
+func isStarterTemplateContent(content string) bool {
+	return strings.Contains(content, "Welcome to Your Website") ||
+		strings.Contains(content, "IMPORTANT FOR AI:") ||
+		strings.Contains(content, "HOME PAGE - Main App Entry Point") ||
+		strings.Contains(content, "REPLACE this entire file") ||
+		strings.Contains(content, "Main App Entry Point")
+}
+
 // WorkspaceHasCustomizedApp returns true when the workspace already contains a customized
 // application beyond the unedited starter template, preventing accidental wipes via useTemplate
 // and catching builds that never modified the starter template.
@@ -942,7 +953,7 @@ func WorkspaceHasCustomizedApp(workspacePath string) bool {
 	homePath := filepath.Join(pagesDir, "Home.tsx")
 	if data, err := os.ReadFile(homePath); err == nil {
 		content := strings.TrimSpace(string(data))
-		if content != "" && !strings.Contains(content, "Welcome to Your Website") {
+		if content != "" && !isStarterTemplateContent(content) {
 			return true
 		}
 	}
@@ -954,7 +965,7 @@ func WorkspaceHasCustomizedApp(workspacePath string) bool {
 		routesContent := string(routesData)
 		hasRootHome := (strings.Contains(routesContent, "path: '/'") || strings.Contains(routesContent, `path: "/"`)) &&
 			strings.Contains(routesContent, "<Home")
-		if !hasRootHome && strings.TrimSpace(routesContent) != "" && !strings.Contains(routesContent, "Welcome to Your Website") {
+		if !hasRootHome && strings.TrimSpace(routesContent) != "" && !isStarterTemplateContent(routesContent) {
 			return true
 		}
 	}
@@ -964,7 +975,7 @@ func WorkspaceHasCustomizedApp(workspacePath string) bool {
 		appPath := filepath.Join(workspacePath, "src", "App.tsx")
 		if appData, err := os.ReadFile(appPath); err == nil {
 			appContent := strings.TrimSpace(string(appData))
-			if appContent != "" && !strings.Contains(appContent, "Welcome to Your Website") {
+			if appContent != "" && !isStarterTemplateContent(appContent) {
 				return true
 			}
 		}
