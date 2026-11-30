@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"crevo-builder/internal/client/keypool"
 	"crevo-builder/internal/models"
 
 	openai "github.com/sashabaranov/go-openai"
@@ -32,6 +33,10 @@ type ConversationState struct {
 // Summarizer handles conversation compression
 type Summarizer struct {
 	client              *openai.Client
+	baseURL             string
+	apiKeys             []string
+	rotationStrategy    string
+	keyCooldown         time.Duration
 	model               string
 	maxTokens           int // Token threshold for triggering summarization
 	keepRecent          int // Number of recent turns to keep in full
@@ -46,18 +51,25 @@ func NewSummarizer(apiKey string) *Summarizer {
 	})
 }
 
+func buildOpenAIClient(apiKey, baseURL string) *openai.Client {
+	if cleanBase := strings.TrimRight(strings.TrimSpace(baseURL), "/"); cleanBase != "" {
+		cleanBase = strings.TrimSuffix(cleanBase, "/chat/completions")
+		openaiConfig := openai.DefaultConfig(apiKey)
+		openaiConfig.BaseURL = cleanBase
+		return openai.NewClientWithConfig(openaiConfig)
+	}
+	return openai.NewClient(apiKey)
+}
+
 // NewSummarizerWithConfig creates a summarizer with full configuration
 func NewSummarizerWithConfig(cfg models.ProviderConfig) *Summarizer {
-	var client *openai.Client
-
-	if cleanBase := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"); cleanBase != "" {
-		cleanBase = strings.TrimSuffix(cleanBase, "/chat/completions")
-		openaiConfig := openai.DefaultConfig(cfg.APIKey)
-		openaiConfig.BaseURL = cleanBase
-		client = openai.NewClientWithConfig(openaiConfig)
-	} else {
-		client = openai.NewClient(cfg.APIKey)
+	keys := keypool.NormalizeKeys(cfg.APIKey, cfg.APIKeys)
+	primaryKey := cfg.APIKey
+	if primaryKey == "" && len(keys) > 0 {
+		primaryKey = keys[0]
 	}
+
+	client := buildOpenAIClient(primaryKey, cfg.BaseURL)
 
 	model := cfg.Model
 	if model == "" {
@@ -70,8 +82,17 @@ func NewSummarizerWithConfig(cfg models.ProviderConfig) *Summarizer {
 		maxCompletionTokens = 500
 	}
 
+	cooldown := keypool.DefaultCooldown
+	if cfg.KeyCooldownSeconds >= 5 {
+		cooldown = time.Duration(cfg.KeyCooldownSeconds) * time.Second
+	}
+
 	return &Summarizer{
 		client:              client,
+		baseURL:             strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
+		apiKeys:             keys,
+		rotationStrategy:    keypool.NormalizeStrategy(cfg.RotationStrategy),
+		keyCooldown:         cooldown,
 		model:               model,
 		maxTokens:           8000, // Trigger at 8000 estimated tokens
 		keepRecent:          6,    // Keep last 6 turns in full
@@ -255,9 +276,8 @@ NOTES: [any issues or pending items]
 
 Be concise. Preserve all file names and specific design choices.`, conversation.String())
 
-	resp, err := s.client.CreateChatCompletion(summarizeCtx, openai.ChatCompletionRequest{
-		Model:               s.model,
-		MaxCompletionTokens: s.maxCompletionTokens, // Use configurable value
+	req := openai.ChatCompletionRequest{
+		Model: s.model,
 		Messages: []openai.ChatCompletionMessage{
 			{
 				Role:    "system",
@@ -268,7 +288,63 @@ Be concise. Preserve all file names and specific design choices.`, conversation.
 				Content: prompt,
 			},
 		},
-	})
+	}
+	// Official OpenAI o-series / gpt-5 prefer MaxCompletionTokens; Gemini and other OpenAI-compat APIs prefer MaxTokens
+	lowerModel := strings.ToLower(s.model)
+	isOfficialOpenAI := s.baseURL == "" || strings.Contains(strings.ToLower(s.baseURL), "api.openai.com")
+	if isOfficialOpenAI && (strings.HasPrefix(lowerModel, "o1") || strings.HasPrefix(lowerModel, "o3") || strings.HasPrefix(lowerModel, "o4") || strings.HasPrefix(lowerModel, "gpt-5")) {
+		req.MaxCompletionTokens = s.maxCompletionTokens
+	} else {
+		summaryTokenBudget := s.maxCompletionTokens
+		// Gemini 2.5/3+ includes internal reasoning tokens inside max_tokens; ensure enough room for the full summary
+		if (strings.Contains(lowerModel, "gemini-2.5") || strings.Contains(lowerModel, "gemini-3") || strings.Contains(lowerModel, "gemini-4")) && summaryTokenBudget < 1500 {
+			summaryTokenBudget = 1500
+		}
+		req.MaxTokens = summaryTokenBudget
+	}
+
+	// Rotate through API key pool on 429 / 401 / 5xx so summarization never fails on a single rate-limited key
+	pool := keypool.Global()
+	scope := strings.ToLower(s.baseURL)
+	if scope == "" {
+		scope = "https://api.openai.com/v1"
+	}
+	var resp openai.ChatCompletionResponse
+	var err error
+
+	if len(s.apiKeys) > 1 {
+		selections := pool.SelectOrdered(scope, s.model, s.rotationStrategy, s.apiKeys, time.Now())
+		for _, sel := range selections {
+			pool.Acquire(scope, sel.Key, time.Now())
+			cli := buildOpenAIClient(sel.Key, s.baseURL)
+			resp, err = cli.CreateChatCompletion(summarizeCtx, req)
+			pool.Release(scope, sel.Key)
+			if err == nil {
+				pool.MarkSuccess(scope, sel.Key)
+				break
+			}
+			lowerErr := strings.ToLower(err.Error())
+			if strings.Contains(lowerErr, "per day") || strings.Contains(lowerErr, "dayperproject") || strings.Contains(lowerErr, "daily limit") || strings.Contains(lowerErr, "limit: 20") {
+				pool.MarkDailyExhausted(scope, sel.Key, s.model, time.Now())
+				continue
+			}
+			if strings.Contains(lowerErr, "429") || strings.Contains(lowerErr, "rate") || strings.Contains(lowerErr, "quota") {
+				pool.MarkRateLimited(scope, sel.Key, s.keyCooldown, time.Now())
+				continue
+			}
+			if strings.Contains(lowerErr, "401") || strings.Contains(lowerErr, "403") || strings.Contains(lowerErr, "api_key_invalid") {
+				pool.MarkInvalid(scope, sel.Key, keypool.DefaultInvalidDuration, time.Now())
+				continue
+			}
+			if strings.Contains(lowerErr, "500") || strings.Contains(lowerErr, "502") || strings.Contains(lowerErr, "503") || strings.Contains(lowerErr, "504") {
+				pool.MarkRateLimited(scope, sel.Key, 15*time.Second, time.Now())
+				continue
+			}
+			break
+		}
+	} else {
+		resp, err = s.client.CreateChatCompletion(summarizeCtx, req)
+	}
 
 	if err != nil {
 		if summarizeCtx.Err() == context.DeadlineExceeded {

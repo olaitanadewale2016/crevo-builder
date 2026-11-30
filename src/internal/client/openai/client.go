@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"crevo-builder/internal/client/keypool"
 	"crevo-builder/internal/models"
 
 	openai "github.com/sashabaranov/go-openai"
@@ -20,16 +21,21 @@ import (
 
 // Client implements AIProvider using OpenAI or compatible APIs
 type Client struct {
-	client          *openai.Client
-	httpClient      *http.Client
-	apiKey          string
-	baseURL         string
-	model           string
-	maxTokens       int
-	reasoningEffort string
-	logger          *logrus.Logger
-	retryConfig     models.RetryConfig
-	onRetry         models.RetryCallback
+	client           *openai.Client
+	httpClient       *http.Client
+	apiKey           string
+	apiKeys          []string
+	rotationStrategy string
+	keyCooldown      time.Duration
+	poolScope        string
+	keyPool          *keypool.Pool
+	baseURL          string
+	model            string
+	maxTokens        int
+	reasoningEffort  string
+	logger           *logrus.Logger
+	retryConfig      models.RetryConfig
+	onRetry          models.RetryCallback
 
 	// Session-cached parameter negotiation flags (avoid re-probing rejected params every turn)
 	negMu                       sync.Mutex
@@ -137,7 +143,13 @@ func NewClientWithRetry(cfg models.ProviderConfig, logger *logrus.Logger, retryC
 		Timeout: 300 * time.Second,
 	}
 
-	openaiConfig := openai.DefaultConfig(cfg.APIKey)
+	allKeys := keypool.NormalizeKeys(cfg.APIKey, cfg.APIKeys)
+	primaryKey := cfg.APIKey
+	if primaryKey == "" && len(allKeys) > 0 {
+		primaryKey = allKeys[0]
+	}
+
+	openaiConfig := openai.DefaultConfig(primaryKey)
 	openaiConfig.BaseURL = strings.TrimSuffix(baseURL, "/chat/completions")
 	openaiConfig.HTTPClient = httpClient
 	oaiClient := openai.NewClientWithConfig(openaiConfig)
@@ -152,17 +164,31 @@ func NewClientWithRetry(cfg models.ProviderConfig, logger *logrus.Logger, retryC
 		maxTokens = 16384
 	}
 
+	keyCooldown := keypool.DefaultCooldown
+	if cfg.KeyCooldownSeconds >= 5 {
+		secs := cfg.KeyCooldownSeconds
+		if secs > 600 {
+			secs = 600
+		}
+		keyCooldown = time.Duration(secs) * time.Second
+	}
+
 	return &Client{
-		client:          oaiClient,
-		httpClient:      httpClient,
-		apiKey:          cfg.APIKey,
-		baseURL:         baseURL,
-		model:           model,
-		maxTokens:       maxTokens,
-		reasoningEffort: cfg.ReasoningEffort,
-		logger:          logger,
-		retryConfig:     retryConfig,
-		onRetry:         onRetry,
+		client:           oaiClient,
+		httpClient:       httpClient,
+		apiKey:           primaryKey,
+		apiKeys:          allKeys,
+		rotationStrategy: keypool.NormalizeStrategy(cfg.RotationStrategy),
+		keyCooldown:      keyCooldown,
+		poolScope:        strings.ToLower(baseURL),
+		keyPool:          keypool.Global(),
+		baseURL:          baseURL,
+		model:            model,
+		maxTokens:        maxTokens,
+		reasoningEffort:  cfg.ReasoningEffort,
+		logger:           logger,
+		retryConfig:      retryConfig,
+		onRetry:          onRetry,
 	}
 }
 
@@ -398,6 +424,7 @@ func isVisionUnsupportedError(lowerErr string) bool {
 func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []models.ToolDefinition) (*models.Response, error) {
 	// Snapshot session-cached negotiation state so rejected parameters are never re-sent
 	c.negMu.Lock()
+	cachedModel := c.model
 	cachedMinimalUnsupported := c.minimalReasoningUnsupported
 	cachedReasoningStripped := c.reasoningStripped
 	cachedTokenFieldSwapped := c.tokenFieldSwapped
@@ -408,7 +435,7 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 	c.negMu.Unlock()
 
 	isGeminiEndpoint := strings.Contains(strings.ToLower(c.baseURL), "googleapis.com") ||
-		strings.Contains(strings.ToLower(c.model), "gemini")
+		strings.Contains(strings.ToLower(cachedModel), "gemini")
 
 	chatMessages := make([]chatMessage, 0, len(messages))
 	for _, msg := range messages {
@@ -463,7 +490,7 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 		}
 	}
 
-	modelsToTry := getModelFallbackPool(c.model, c.baseURL)
+	modelsToTry := getModelFallbackPool(cachedModel, c.baseURL)
 	endpoint := resolveChatEndpoint(c.baseURL)
 	if cachedResolvedEndpoint != "" {
 		endpoint = cachedResolvedEndpoint
@@ -484,14 +511,19 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 			Tools:    chatTools,
 		}
 		if !cachedTokenCapStripped && c.maxTokens > 0 {
+			effectiveMaxTokens := c.maxTokens
+			// Gemini 2.0 Flash / Flash-Lite hard cap output at 8192 tokens; clamp on failover to avoid a wasted 400 probe
+			if strings.Contains(strings.ToLower(candidateModel), "gemini-2.0") && effectiveMaxTokens > 8192 {
+				effectiveMaxTokens = 8192
+			}
 			useMaxCompletion := requiresMaxCompletionTokens(candidateModel, c.baseURL)
 			if cachedTokenFieldSwapped {
 				useMaxCompletion = !useMaxCompletion
 			}
 			if useMaxCompletion {
-				reqPayload.MaxCompletionTokens = c.maxTokens
+				reqPayload.MaxCompletionTokens = effectiveMaxTokens
 			} else {
-				reqPayload.MaxTokens = c.maxTokens
+				reqPayload.MaxTokens = effectiveMaxTokens
 			}
 		}
 
@@ -500,11 +532,14 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 			if isGeminiOrThinkingModel(candidateModel) {
 				// Prevent thinking models (gemini-2.5/3/4, gemma-4, thinking, hydrogen) from burning
 				// 20-50s of hidden reasoning tokens on routine/medium turns.
+				// Note: Gemini 2.5 OpenAI-compat accepts "none"/"low"/"medium"/"high" (not "minimal"),
+				// whereas Gemini 3+ accepts "minimal". Using "low" for Gemini 2.5 avoids a wasted 400 probe.
+				isGemini25 := strings.Contains(strings.ToLower(candidateModel), "gemini-2.5")
 				switch effortLower {
 				case "high":
 					reqPayload.ReasoningEffort = "high"
 				case "low":
-					if cachedMinimalUnsupported {
+					if cachedMinimalUnsupported || isGemini25 {
 						reqPayload.ReasoningEffort = "low"
 					} else {
 						reqPayload.ReasoningEffort = "minimal"
@@ -533,10 +568,10 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 				"endpoint":   endpoint,
 				"messages":   len(messages),
 				"max_tokens": c.maxTokens,
+				"key_pool":   len(c.apiKeys),
 			}).Debug("Sending chat request")
 		}
 
-		maxAttempts := 6
 		minimalUnsupported := cachedMinimalUnsupported
 		reasoningStripped := cachedReasoningStripped
 		tokenFieldSwapped := cachedTokenFieldSwapped
@@ -546,310 +581,460 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 		v1Retried := v1Fallback != "" && endpoint == v1Fallback
 		activeEndpoint := endpoint
 
-		for attempt := 0; attempt < maxAttempts; attempt++ {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			default:
+		pool := c.keyPool
+		if pool == nil {
+			pool = keypool.Global()
+		}
+		candidateKeys := c.apiKeys
+		if len(candidateKeys) == 0 {
+			candidateKeys = []string{c.apiKey}
+		}
+		hasMultiKeyPool := len(candidateKeys) > 1
+		maxWaves := 2
+		if !hasMultiKeyPool {
+			maxWaves = 4
+		}
+		allKeysDailyExhausted := false
+
+		for wave := 0; wave < maxWaves && !success; wave++ {
+			selections := pool.SelectOrdered(c.poolScope, candidateModel, c.rotationStrategy, candidateKeys, time.Now())
+			if len(selections) == 0 {
+				selections = []keypool.Selection{{Key: c.apiKey}}
 			}
 
-			httpReq, reqErr := http.NewRequestWithContext(ctx, "POST", activeEndpoint, bytes.NewReader(reqBodyBytes))
-			if reqErr != nil {
-				lastErr = reqErr
-				break
-			}
-			httpReq.Header.Set("Content-Type", "application/json")
-			httpReq.Header.Set("Accept", "application/json")
-			httpReq.Header.Set("User-Agent", models.HTTPUserAgent)
-			if c.apiKey != "" {
-				httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
-			}
-			if strings.Contains(strings.ToLower(activeEndpoint), "openrouter.ai") {
-				httpReq.Header.Set("HTTP-Referer", "https://crevoai.com")
-				httpReq.Header.Set("X-Title", "Crevo")
-			}
-
-			httpResp, doErr := c.httpClient.Do(httpReq)
-			if doErr != nil {
-				lastErr = doErr
-				time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
-				continue
+			// Partition selections: try all immediately healthy keys first (0ms failover!).
+			// If NO keys are healthy on this model:
+			// - If all keys are daily-exhausted / invalid (Degraded), skip immediately to the next sibling model!
+			// - If some keys are only in short RPM cooldown, sleep once for the earliest cooldown (capped at 10s) and try them.
+			var keysThisWave []keypool.Selection
+			var earliestCooling *keypool.Selection
+			allDegraded := true
+			for i := range selections {
+				sel := selections[i]
+				if !sel.Degraded {
+					allDegraded = false
+				}
+				if !sel.Cooling && !sel.Degraded {
+					keysThisWave = append(keysThisWave, sel)
+				} else if sel.Cooling && earliestCooling == nil {
+					sCopy := sel
+					earliestCooling = &sCopy
+				}
 			}
 
-			bodyBytes, readErr := io.ReadAll(httpResp.Body)
-			httpResp.Body.Close()
-			if readErr != nil {
-				lastErr = readErr
-				continue
+			if len(keysThisWave) == 0 {
+				if allDegraded && modelIdx < len(modelsToTry)-1 {
+					allKeysDailyExhausted = true
+					break
+				}
+				if earliestCooling != nil {
+					waitDur := earliestCooling.WaitDuration
+					if waitDur > 10*time.Second {
+						waitDur = 10 * time.Second
+					}
+					if waitDur > 0 && wave > 0 {
+						if c.logger != nil {
+							c.logger.Warnf("All %d key(s) cooling on %s; waiting %v before wave %d/%d", len(selections), candidateModel, waitDur, wave+1, maxWaves)
+						}
+						select {
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						case <-time.After(waitDur):
+						}
+					}
+					// Try all non-degraded cooling keys (or single-key fallback)
+					for _, sel := range selections {
+						if !sel.Degraded || !hasMultiKeyPool {
+							keysThisWave = append(keysThisWave, sel)
+						}
+					}
+				}
+				if len(keysThisWave) == 0 {
+					if modelIdx < len(modelsToTry)-1 {
+						allKeysDailyExhausted = true
+						break
+					}
+					keysThisWave = selections[:1]
+				}
 			}
 
-			if httpResp.StatusCode >= 200 && httpResp.StatusCode < 300 {
-				trimmedBody := strings.TrimSpace(string(bodyBytes))
-				if strings.HasPrefix(strings.ToLower(trimmedBody), "<!doctype") || strings.HasPrefix(strings.ToLower(trimmedBody), "<html") {
-					lastErr = fmt.Errorf("invalid API base URL (%s): endpoint returned HTML instead of JSON", activeEndpoint)
-					if !v1Retried && v1Fallback != "" {
+			fatalModelErr := false
+			for keyStep, sel := range keysThisWave {
+				if success || fatalModelErr {
+					break
+				}
+
+				// Allow up to 4 in-place parameter self-healing retries (400/422/404 v1Fallback) on the same key
+				for negAttempt := 0; negAttempt < 5; negAttempt++ {
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					default:
+					}
+
+					activeKey := sel.Key
+					if activeKey != "" {
+						pool.Acquire(c.poolScope, activeKey, time.Now())
+					}
+
+					httpReq, reqErr := http.NewRequestWithContext(ctx, "POST", activeEndpoint, bytes.NewReader(reqBodyBytes))
+					if reqErr != nil {
+						if activeKey != "" {
+							pool.Release(c.poolScope, activeKey)
+						}
+						lastErr = reqErr
+						fatalModelErr = true
+						break
+					}
+					httpReq.Header.Set("Content-Type", "application/json")
+					httpReq.Header.Set("Accept", "application/json")
+					httpReq.Header.Set("User-Agent", models.HTTPUserAgent)
+					if activeKey != "" {
+						httpReq.Header.Set("Authorization", "Bearer "+activeKey)
+					}
+					if strings.Contains(strings.ToLower(activeEndpoint), "openrouter.ai") {
+						httpReq.Header.Set("HTTP-Referer", "https://crevoai.com")
+						httpReq.Header.Set("X-Title", "Crevo")
+					}
+
+					httpResp, doErr := c.httpClient.Do(httpReq)
+					if activeKey != "" {
+						pool.Release(c.poolScope, activeKey)
+					}
+					if doErr != nil {
+						lastErr = doErr
+						if activeKey != "" {
+							pool.MarkRateLimited(c.poolScope, activeKey, 10*time.Second, time.Now())
+						}
+						if !hasMultiKeyPool {
+							time.Sleep(time.Duration(wave+1) * 500 * time.Millisecond)
+						}
+						break // Rotate to next key immediately
+					}
+
+					bodyBytes, readErr := io.ReadAll(httpResp.Body)
+					httpResp.Body.Close()
+					if readErr != nil {
+						lastErr = readErr
+						break
+					}
+
+					if httpResp.StatusCode >= 200 && httpResp.StatusCode < 300 {
+						trimmedBody := strings.TrimSpace(string(bodyBytes))
+						if strings.HasPrefix(strings.ToLower(trimmedBody), "<!doctype") || strings.HasPrefix(strings.ToLower(trimmedBody), "<html") {
+							lastErr = fmt.Errorf("invalid API base URL (%s): endpoint returned HTML instead of JSON", activeEndpoint)
+							if !v1Retried && v1Fallback != "" {
+								v1Retried = true
+								activeEndpoint = v1Fallback
+								c.negMu.Lock()
+								c.resolvedEndpoint = activeEndpoint
+								c.negMu.Unlock()
+								continue
+							}
+							fatalModelErr = true
+							break
+						}
+						var cr chatResponse
+						if unmarshalErr := json.Unmarshal(bodyBytes, &cr); unmarshalErr != nil {
+							lastErr = fmt.Errorf("failed to decode response from %s: %w", activeEndpoint, unmarshalErr)
+							break
+						}
+
+						// Check if the AI provider filtered out tool calls due to malformed call format
+						if len(cr.Choices) > 0 {
+							finishReason := cr.Choices[0].FinishReason
+							if strings.Contains(finishReason, "MALFORMED_FUNCTION_CALL") && len(cr.Choices[0].Message.ToolCalls) == 0 {
+								lastErr = fmt.Errorf("AI provider filtered malformed function call: %s", finishReason)
+								if c.logger != nil {
+									c.logger.Warnf("Model %s returned malformed function call (%s), failing over", candidateModel, finishReason)
+								}
+								fatalModelErr = true
+								break // Try next model in pool
+							}
+						}
+
+						if activeKey != "" {
+							pool.MarkSuccess(c.poolScope, activeKey)
+						}
+						finalResp = cr
+						success = true
+						c.negMu.Lock()
+						c.resolvedEndpoint = activeEndpoint
+						prevModel := c.model
+						if candidateModel != c.model {
+							c.model = candidateModel
+						}
+						c.negMu.Unlock()
+						if candidateModel != prevModel && c.logger != nil {
+							c.logger.WithFields(logrus.Fields{
+								"previous_model": prevModel,
+								"new_model":      candidateModel,
+							}).Info("Successfully switched to fallback model")
+						}
+						break
+					}
+
+					// Parse error from upstream (handles both standard JSON objects and Gemini's JSON array wrapper)
+					type upstreamErrStruct struct {
+						Error struct {
+							Message string `json:"message"`
+						} `json:"error"`
+						Message string `json:"message"`
+						Detail  string `json:"detail"`
+					}
+					var errObj upstreamErrStruct
+					_ = json.Unmarshal(bodyBytes, &errObj)
+					errMsg := errObj.Error.Message
+					if errMsg == "" {
+						var errArr []upstreamErrStruct
+						if json.Unmarshal(bodyBytes, &errArr) == nil && len(errArr) > 0 {
+							errMsg = errArr[0].Error.Message
+							if errMsg == "" {
+								errMsg = errArr[0].Message
+							}
+						}
+					}
+					if errMsg == "" {
+						errMsg = errObj.Message
+					}
+					if errMsg == "" {
+						errMsg = errObj.Detail
+					}
+					if errMsg == "" {
+						errMsg = string(bodyBytes)
+						if len(errMsg) > 400 {
+							errMsg = errMsg[:400] + "..."
+						}
+					}
+					lastErr = fmt.Errorf("HTTP %d (%s): %s", httpResp.StatusCode, candidateModel, errMsg)
+					lowerErr := strings.ToLower(errMsg)
+
+					// If bare custom base URL returned 404 (missing /v1), automatically retry with /v1/chat/completions
+					if httpResp.StatusCode == 404 && !v1Retried && v1Fallback != "" {
 						v1Retried = true
 						activeEndpoint = v1Fallback
 						c.negMu.Lock()
 						c.resolvedEndpoint = activeEndpoint
 						c.negMu.Unlock()
+						if c.logger != nil {
+							c.logger.Warnf("Endpoint %s returned 404, retrying with %s", endpoint, activeEndpoint)
+						}
 						continue
 					}
+
+					// Automatic parameter negotiation on HTTP 400 / 422 for custom OpenAI-compatible gateways
+					if httpResp.StatusCode == 400 || httpResp.StatusCode == 422 {
+						mutated := false
+
+						if !visionUnsupported && hasMultipartUserImages(reqPayload.Messages) && isVisionUnsupportedError(lowerErr) {
+							visionUnsupported = true
+							reqPayload.Messages = downgradeChatMessagesToText(reqPayload.Messages)
+							mutated = true
+							c.negMu.Lock()
+							c.visionUnsupported = true
+							c.negMu.Unlock()
+							if c.logger != nil {
+								c.logger.Warnf("Model %s rejected multimodal image input (%d), retrying text-only", candidateModel, httpResp.StatusCode)
+							}
+						} else if reqPayload.ReasoningEffort == "minimal" && !minimalUnsupported {
+							minimalUnsupported = true
+							reqPayload.ReasoningEffort = "low"
+							mutated = true
+							c.negMu.Lock()
+							c.minimalReasoningUnsupported = true
+							c.negMu.Unlock()
+							if c.logger != nil {
+								c.logger.Warnf("Model %s rejected reasoning_effort=minimal (%d), retrying with low", candidateModel, httpResp.StatusCode)
+							}
+						} else if reqPayload.ReasoningEffort != "" && !reasoningStripped {
+							reasoningStripped = true
+							reqPayload.ReasoningEffort = ""
+							mutated = true
+							c.negMu.Lock()
+							c.reasoningStripped = true
+							c.negMu.Unlock()
+							if c.logger != nil {
+								c.logger.Warnf("Model %s rejected reasoning_effort (%d), retrying without it", candidateModel, httpResp.StatusCode)
+							}
+						} else if !tokenFieldSwapped && reqPayload.MaxTokens > 0 && strings.Contains(lowerErr, "max_completion_tokens") {
+							tokenFieldSwapped = true
+							reqPayload.MaxCompletionTokens = reqPayload.MaxTokens
+							reqPayload.MaxTokens = 0
+							mutated = true
+							c.negMu.Lock()
+							c.tokenFieldSwapped = true
+							c.negMu.Unlock()
+							if c.logger != nil {
+								c.logger.Warnf("Model %s requires max_completion_tokens, switching from max_tokens", candidateModel)
+							}
+						} else if !tokenFieldSwapped && reqPayload.MaxCompletionTokens > 0 &&
+							(strings.Contains(lowerErr, "max_completion_tokens") || strings.Contains(lowerErr, "unrecognized") || strings.Contains(lowerErr, "unknown") || strings.Contains(lowerErr, "extra_forbidden") || strings.Contains(lowerErr, "additional properties")) {
+							tokenFieldSwapped = true
+							reqPayload.MaxTokens = reqPayload.MaxCompletionTokens
+							reqPayload.MaxCompletionTokens = 0
+							mutated = true
+							c.negMu.Lock()
+							c.tokenFieldSwapped = true
+							c.negMu.Unlock()
+							if c.logger != nil {
+								c.logger.Warnf("Model %s rejected max_completion_tokens, switching to max_tokens", candidateModel)
+							}
+						} else if !tokenCapStripped && (reqPayload.MaxTokens > 0 || reqPayload.MaxCompletionTokens > 0) &&
+							(strings.Contains(lowerErr, "max_tokens") || strings.Contains(lowerErr, "max_completion_tokens") || strings.Contains(lowerErr, "max output") || strings.Contains(lowerErr, "at most") || strings.Contains(lowerErr, "must be <=") || strings.Contains(lowerErr, "exceeds")) {
+							tokenCapStripped = true
+							reqPayload.MaxTokens = 0
+							reqPayload.MaxCompletionTokens = 0
+							mutated = true
+							c.negMu.Lock()
+							c.tokenCapStripped = true
+							c.negMu.Unlock()
+							if c.logger != nil {
+								c.logger.Warnf("Model %s rejected max_tokens value (%d), retrying without explicit token cap", candidateModel, c.maxTokens)
+							}
+						} else if !extraContentStripped && strings.Contains(lowerErr, "extra_content") {
+							extraContentStripped = true
+							for mi := range reqPayload.Messages {
+								for ti := range reqPayload.Messages[mi].ToolCalls {
+									reqPayload.Messages[mi].ToolCalls[ti].ExtraContent = nil
+								}
+							}
+							mutated = true
+							c.negMu.Lock()
+							c.extraContentStripped = true
+							c.negMu.Unlock()
+						}
+
+						if mutated {
+							if reBytes, mErr := json.Marshal(reqPayload); mErr == nil {
+								reqBodyBytes = reBytes
+								continue
+							}
+						}
+						// Non-recoverable 400/422: do not burn remaining keys on a schema error
+						fatalModelErr = true
+						break
+					}
+
+					if httpResp.StatusCode == 429 {
+						isTrueDailyLimit := isDailyQuotaErrorBody(errMsg, bodyBytes)
+
+						if isTrueDailyLimit {
+							if activeKey != "" {
+								pool.MarkDailyExhausted(c.poolScope, activeKey, candidateModel, time.Now())
+							}
+							quotaErr := fmt.Errorf("HTTP 429: Daily quota exhausted for %s (free-tier limit reached). Add more project API keys, enable billing, or switch AI provider/model in Admin → AI Providers", candidateModel)
+							if primaryDailyQuotaErr == nil {
+								primaryDailyQuotaErr = quotaErr
+							}
+							lastErr = quotaErr
+							if c.logger != nil {
+								c.logger.Warnf("Key %s exhausted daily quota on %s; rotating immediately to next healthy key (%d/%d in wave)", sel.Fingerprint, candidateModel, keyStep+1, len(keysThisWave))
+							}
+							// Instant 0ms failover to next key in pool!
+							break
+						}
+
+						// Short RPM/TPM burst limit
+						cooldown := extractRetryDelay(httpResp.Header.Get("Retry-After"), bodyBytes, wave)
+						keyCooldown := cooldown
+						if keyCooldown < c.keyCooldown && hasMultiKeyPool {
+							// Keep throttled key out of rotation for at least the parsed retryDelay (min 15s)
+							if keyCooldown < 15*time.Second {
+								keyCooldown = 15 * time.Second
+							}
+						}
+						if activeKey != "" {
+							pool.MarkRateLimited(c.poolScope, activeKey, keyCooldown, time.Now())
+						}
+
+						if hasMultiKeyPool && keyStep < len(keysThisWave)-1 {
+							if c.logger != nil {
+								c.logger.Warnf("Key %s rate limited (429) on %s (cooldown %v); rotating immediately to next key", sel.Fingerprint, candidateModel, keyCooldown)
+							}
+							// Instant 0ms failover to next healthy key in pool!
+							break
+						}
+
+						// Single key (or last key in wave): respect backoff before next wave
+						if c.onRetry != nil {
+							c.onRetry(wave+1, maxWaves, cooldown, lastErr)
+						}
+						sleepDuration := cooldown
+						if sleepDuration > 10*time.Second {
+							sleepDuration = 10 * time.Second
+						}
+						if wave < maxWaves-1 {
+							if c.logger != nil {
+								c.logger.Warnf("Model %s rate limited (429). Waiting %v before wave %d/%d", candidateModel, sleepDuration, wave+2, maxWaves)
+							}
+							select {
+							case <-ctx.Done():
+								return nil, ctx.Err()
+							case <-time.After(sleepDuration):
+							}
+						}
+						break
+					}
+
+					// Fatal auth errors (401/403): quarantine THIS bad key and rotate immediately if more keys exist!
+					if httpResp.StatusCode == 401 || httpResp.StatusCode == 403 {
+						if activeKey != "" {
+							pool.MarkInvalid(c.poolScope, activeKey, keypool.DefaultInvalidDuration, time.Now())
+						}
+						if hasMultiKeyPool && keyStep < len(keysThisWave)-1 {
+							if c.logger != nil {
+								c.logger.Warnf("Key %s rejected with HTTP %d on %s; quarantined 15m and failing over to next key", sel.Fingerprint, httpResp.StatusCode, candidateModel)
+							}
+							break
+						}
+						if !hasMultiKeyPool {
+							return nil, lastErr
+						}
+						break
+					}
+
+					// For 500-504 / 529 server overload: put key on brief cooldown and rotate immediately!
+					if (httpResp.StatusCode >= 500 && httpResp.StatusCode <= 504) || httpResp.StatusCode == 529 {
+						if activeKey != "" {
+							pool.MarkRateLimited(c.poolScope, activeKey, 15*time.Second, time.Now())
+						}
+						if c.onRetry != nil {
+							c.onRetry(wave+1, maxWaves, time.Second, lastErr)
+						}
+						if hasMultiKeyPool && keyStep < len(keysThisWave)-1 {
+							if c.logger != nil {
+								c.logger.Warnf("Key %s got HTTP %d on %s; rotating immediately to next key", sel.Fingerprint, httpResp.StatusCode, candidateModel)
+							}
+							break
+						}
+						if modelIdx < len(modelsToTry)-1 && wave >= maxWaves-1 {
+							fatalModelErr = true
+							break
+						}
+						select {
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						case <-time.After(time.Duration(wave+1) * time.Second):
+						}
+						break
+					}
+
+					// Other fatal errors (404 invalid model, context length, etc.) -> move to next model
+					fatalModelErr = true
 					break
 				}
-				var cr chatResponse
-				if unmarshalErr := json.Unmarshal(bodyBytes, &cr); unmarshalErr != nil {
-					lastErr = fmt.Errorf("failed to decode response from %s: %w", activeEndpoint, unmarshalErr)
-					continue
-				}
+			}
 
-				// Check if the AI provider filtered out tool calls due to malformed call format
-				if len(cr.Choices) > 0 {
-					finishReason := cr.Choices[0].FinishReason
-					if strings.Contains(finishReason, "MALFORMED_FUNCTION_CALL") && len(cr.Choices[0].Message.ToolCalls) == 0 {
-						lastErr = fmt.Errorf("AI provider filtered malformed function call: %s", finishReason)
-						if c.logger != nil {
-							c.logger.Warnf("Model %s returned malformed function call (%s), failing over", candidateModel, finishReason)
-						}
-						break // Try next model in pool
-					}
-				}
-
-				finalResp = cr
-				success = true
-				c.negMu.Lock()
-				c.resolvedEndpoint = activeEndpoint
-				c.negMu.Unlock()
-				if candidateModel != c.model {
-					if c.logger != nil {
-						c.logger.WithFields(logrus.Fields{
-							"previous_model": c.model,
-							"new_model":      candidateModel,
-						}).Info("Successfully switched to fallback model")
-					}
-					c.model = candidateModel
-				}
+			if fatalModelErr || allKeysDailyExhausted {
 				break
 			}
-
-			// Parse error from upstream (handles both standard JSON objects and Gemini's JSON array wrapper)
-			type upstreamErrStruct struct {
-				Error struct {
-					Message string `json:"message"`
-				} `json:"error"`
-				Message string `json:"message"`
-				Detail  string `json:"detail"`
-			}
-			var errObj upstreamErrStruct
-			_ = json.Unmarshal(bodyBytes, &errObj)
-			errMsg := errObj.Error.Message
-			if errMsg == "" {
-				var errArr []upstreamErrStruct
-				if json.Unmarshal(bodyBytes, &errArr) == nil && len(errArr) > 0 {
-					errMsg = errArr[0].Error.Message
-					if errMsg == "" {
-						errMsg = errArr[0].Message
-					}
-				}
-			}
-			if errMsg == "" {
-				errMsg = errObj.Message
-			}
-			if errMsg == "" {
-				errMsg = errObj.Detail
-			}
-			if errMsg == "" {
-				errMsg = string(bodyBytes)
-				if len(errMsg) > 400 {
-					errMsg = errMsg[:400] + "..."
-				}
-			}
-			lastErr = fmt.Errorf("HTTP %d (%s): %s", httpResp.StatusCode, candidateModel, errMsg)
-			lowerErr := strings.ToLower(errMsg)
-
-			// If bare custom base URL returned 404 (missing /v1), automatically retry with /v1/chat/completions
-			if httpResp.StatusCode == 404 && !v1Retried && v1Fallback != "" {
-				v1Retried = true
-				activeEndpoint = v1Fallback
-				c.negMu.Lock()
-				c.resolvedEndpoint = activeEndpoint
-				c.negMu.Unlock()
-				if c.logger != nil {
-					c.logger.Warnf("Endpoint %s returned 404, retrying with %s", endpoint, activeEndpoint)
-				}
-				continue
-			}
-
-			// Automatic parameter negotiation on HTTP 400 / 422 for custom OpenAI-compatible gateways
-			if httpResp.StatusCode == 400 || httpResp.StatusCode == 422 {
-				mutated := false
-
-				// 0. If upstream explicitly rejected multimodal image_url content, downgrade to plain text immediately
-				//    before touching unrelated params like reasoning_effort on non-vision reasoning models.
-				if !visionUnsupported && hasMultipartUserImages(reqPayload.Messages) && isVisionUnsupportedError(lowerErr) {
-					visionUnsupported = true
-					reqPayload.Messages = downgradeChatMessagesToText(reqPayload.Messages)
-					mutated = true
-					c.negMu.Lock()
-					c.visionUnsupported = true
-					c.negMu.Unlock()
-					if c.logger != nil {
-						c.logger.Warnf("Model %s rejected multimodal image input (%d), retrying text-only", candidateModel, httpResp.StatusCode)
-					}
-				} else if reqPayload.ReasoningEffort == "minimal" && !minimalUnsupported {
-					// 1a. Downgrade reasoning_effort "minimal" -> "low" if upstream rejects "minimal"
-					minimalUnsupported = true
-					reqPayload.ReasoningEffort = "low"
-					mutated = true
-					c.negMu.Lock()
-					c.minimalReasoningUnsupported = true
-					c.negMu.Unlock()
-					if c.logger != nil {
-						c.logger.Warnf("Model %s rejected reasoning_effort=minimal (%d), retrying with low", candidateModel, httpResp.StatusCode)
-					}
-				} else if reqPayload.ReasoningEffort != "" && !reasoningStripped {
-					// 1b. Strip reasoning_effort completely if still rejected
-					reasoningStripped = true
-					reqPayload.ReasoningEffort = ""
-					mutated = true
-					c.negMu.Lock()
-					c.reasoningStripped = true
-					c.negMu.Unlock()
-					if c.logger != nil {
-						c.logger.Warnf("Model %s rejected reasoning_effort (%d), retrying without it", candidateModel, httpResp.StatusCode)
-					}
-				} else if !tokenFieldSwapped && reqPayload.MaxTokens > 0 && strings.Contains(lowerErr, "max_completion_tokens") {
-					// 2a. Upstream requires max_completion_tokens instead of max_tokens (e.g. OpenAI o-series / gpt-5)
-					tokenFieldSwapped = true
-					reqPayload.MaxCompletionTokens = reqPayload.MaxTokens
-					reqPayload.MaxTokens = 0
-					mutated = true
-					c.negMu.Lock()
-					c.tokenFieldSwapped = true
-					c.negMu.Unlock()
-					if c.logger != nil {
-						c.logger.Warnf("Model %s requires max_completion_tokens, switching from max_tokens", candidateModel)
-					}
-				} else if !tokenFieldSwapped && reqPayload.MaxCompletionTokens > 0 &&
-					(strings.Contains(lowerErr, "max_completion_tokens") || strings.Contains(lowerErr, "unrecognized") || strings.Contains(lowerErr, "unknown") || strings.Contains(lowerErr, "extra_forbidden") || strings.Contains(lowerErr, "additional properties")) {
-					// 2b. Custom proxy rejects max_completion_tokens -> switch to max_tokens
-					tokenFieldSwapped = true
-					reqPayload.MaxTokens = reqPayload.MaxCompletionTokens
-					reqPayload.MaxCompletionTokens = 0
-					mutated = true
-					c.negMu.Lock()
-					c.tokenFieldSwapped = true
-					c.negMu.Unlock()
-					if c.logger != nil {
-						c.logger.Warnf("Model %s rejected max_completion_tokens, switching to max_tokens", candidateModel)
-					}
-				} else if !tokenCapStripped && (reqPayload.MaxTokens > 0 || reqPayload.MaxCompletionTokens > 0) &&
-					(strings.Contains(lowerErr, "max_tokens") || strings.Contains(lowerErr, "max_completion_tokens") || strings.Contains(lowerErr, "max output") || strings.Contains(lowerErr, "at most") || strings.Contains(lowerErr, "must be <=") || strings.Contains(lowerErr, "exceeds")) {
-					// 3. Configured max_tokens exceeds this model's output limit -> omit cap and let upstream use default
-					tokenCapStripped = true
-					reqPayload.MaxTokens = 0
-					reqPayload.MaxCompletionTokens = 0
-					mutated = true
-					c.negMu.Lock()
-					c.tokenCapStripped = true
-					c.negMu.Unlock()
-					if c.logger != nil {
-						c.logger.Warnf("Model %s rejected max_tokens value (%d), retrying without explicit token cap", candidateModel, c.maxTokens)
-					}
-				} else if !extraContentStripped && strings.Contains(lowerErr, "extra_content") {
-					// 4. Strip Gemini extra_content fields if upstream proxy rejects them
-					extraContentStripped = true
-					for mi := range reqPayload.Messages {
-						for ti := range reqPayload.Messages[mi].ToolCalls {
-							reqPayload.Messages[mi].ToolCalls[ti].ExtraContent = nil
-						}
-					}
-					mutated = true
-					c.negMu.Lock()
-					c.extraContentStripped = true
-					c.negMu.Unlock()
-				}
-
-				if mutated {
-					if reBytes, mErr := json.Marshal(reqPayload); mErr == nil {
-						reqBodyBytes = reBytes
-						continue
-					}
-				}
-			}
-
-			if c.onRetry != nil {
-				c.onRetry(attempt+1, maxAttempts, time.Second, lastErr)
-			}
-
-			if httpResp.StatusCode == 429 {
-				isTrueDailyLimit := strings.Contains(lowerErr, "per day") ||
-					strings.Contains(lowerErr, "per-day") ||
-					strings.Contains(errMsg, "DayPerProject") ||
-					strings.Contains(errMsg, "limit: 20") ||
-					strings.Contains(lowerErr, "generate_content_free_tier_requests") ||
-					strings.Contains(lowerErr, "daily limit")
-
-				// Only fail over to another model if it is an actual 24h daily quota exhaustion
-				if isTrueDailyLimit {
-					quotaErr := fmt.Errorf("HTTP 429: Daily quota exhausted for %s (free-tier limit reached). Wait for reset, enable billing, or switch AI provider/model in Admin → AI Providers", candidateModel)
-					if primaryDailyQuotaErr == nil {
-						primaryDailyQuotaErr = quotaErr
-					}
-					lastErr = quotaErr
-					if modelIdx < len(modelsToTry)-1 {
-						if c.logger != nil {
-							c.logger.Warnf("Model %s exhausted daily quota, failing over to next model: %s", candidateModel, modelsToTry[modelIdx+1])
-						}
-					}
-					break
-				}
-
-				// Cap 429 retry attempts to 3 retries (4 total attempts)
-				if attempt >= 3 {
-					break
-				}
-
-				// Extract retry delay from header, JSON details (e.g. Google's retryDelay), or fast adaptive backoff
-				sleepDuration := extractRetryDelay(httpResp.Header.Get("Retry-After"), bodyBytes, attempt)
-				if sleepDuration > 10*time.Second {
-					sleepDuration = 10 * time.Second
-				}
-
-				if c.logger != nil {
-					c.logger.Warnf("Model %s rate limited (429). Waiting %v before attempt %d/4 (upstream: %s)", candidateModel, sleepDuration, attempt+2, errMsg)
-				}
-				select {
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				case <-time.After(sleepDuration):
-				}
-				continue
-			}
-
-			// For 500-504 server overload, try next model if available
-			if httpResp.StatusCode >= 500 && httpResp.StatusCode <= 504 {
-				if modelIdx < len(modelsToTry)-1 {
-					if c.logger != nil {
-						c.logger.Warnf("Model %s returned status %d, trying next model: %s", candidateModel, httpResp.StatusCode, modelsToTry[modelIdx+1])
-					}
-					break
-				}
-				time.Sleep(time.Duration(attempt+1) * time.Second)
-				continue
-			}
-
-			// Fatal auth errors (401/403): return immediately without trying sibling fallback models
-			if httpResp.StatusCode == 401 || httpResp.StatusCode == 403 {
-				return nil, lastErr
-			}
-
-			// Fatal errors (400, 404, context length)
-			break
 		}
 
 		if success {
 			break
+		}
+		if allKeysDailyExhausted && modelIdx < len(modelsToTry)-1 && c.logger != nil {
+			c.logger.Warnf("All keys exhausted daily quota on %s; failing over to sibling model %s", candidateModel, modelsToTry[modelIdx+1])
 		}
 	}
 
@@ -863,7 +1048,7 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 		}
 		if c.logger != nil {
 			c.logger.WithFields(logrus.Fields{
-				"model":    c.model,
+				"model":    cachedModel,
 				"duration": fmt.Sprintf("%.2fs", duration.Seconds()),
 				"error":    lastErr.Error(),
 			}).Debug("AI request failed")
@@ -877,9 +1062,13 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 
 	resp := finalResp
 
+	c.negMu.Lock()
+	activeLogModel := c.model
+	c.negMu.Unlock()
+
 	if c.logger != nil {
 		c.logger.WithFields(logrus.Fields{
-			"model":         c.model,
+			"model":         activeLogModel,
 			"duration":      fmt.Sprintf("%.2fs", duration.Seconds()),
 			"prompt_tokens": resp.Usage.PromptTokens,
 			"comp_tokens":   resp.Usage.CompletionTokens,
@@ -985,6 +1174,30 @@ func ConvertToolCallsToOpenAI(calls []models.ToolCall) []openai.ToolCall {
 	return result
 }
 
+// isDailyQuotaErrorBody checks both the parsed message and raw JSON error details (including Gemini RPC QuotaFailure quotaId)
+// to distinguish 24-hour daily quota exhaustion (RPD) from temporary per-minute (RPM/TPM) bursts.
+func isDailyQuotaErrorBody(errMsg string, bodyBytes []byte) bool {
+	combined := strings.ToLower(errMsg + " " + string(bodyBytes))
+	if strings.Contains(combined, "per day") ||
+		strings.Contains(combined, "per-day") ||
+		strings.Contains(combined, "dayperproject") ||
+		strings.Contains(combined, "perday") ||
+		strings.Contains(combined, "daily limit") ||
+		strings.Contains(combined, "limit: 20") {
+		return true
+	}
+	if strings.Contains(combined, "per minute") ||
+		strings.Contains(combined, "per-minute") ||
+		strings.Contains(combined, "perminute") ||
+		strings.Contains(combined, "minuteperproject") ||
+		strings.Contains(combined, "tokens per min") ||
+		strings.Contains(combined, "rpm") ||
+		strings.Contains(combined, "tpm") {
+		return false
+	}
+	return strings.Contains(combined, "generate_content_free_tier_requests")
+}
+
 // extractRetryDelay attempts to parse retry delay from headers or Gemini/OpenAI error body
 func extractRetryDelay(headerVal string, bodyBytes []byte, attempt int) time.Duration {
 	// 1. Check HTTP header (standard Retry-After)
@@ -997,7 +1210,8 @@ func extractRetryDelay(headerVal string, bodyBytes []byte, attempt int) time.Dur
 	bodyStr := string(bodyBytes)
 
 	// 2. Check JSON details for Google RPC RetryInfo: "retryDelay": "23s"
-	var geminiErr struct {
+	// Handles BOTH standard JSON objects AND Gemini's OpenAI-compat JSON array wrapper!
+	type geminiErrShape struct {
 		Error struct {
 			Message string `json:"message"`
 			Details []struct {
@@ -1006,17 +1220,33 @@ func extractRetryDelay(headerVal string, bodyBytes []byte, attempt int) time.Dur
 			} `json:"details"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal(bodyBytes, &geminiErr); err == nil {
-		for _, d := range geminiErr.Error.Details {
+	checkGeminiErr := func(ge geminiErrShape) (time.Duration, bool) {
+		for _, d := range ge.Error.Details {
 			if d.RetryDelay != "" {
 				clean := strings.TrimSuffix(strings.TrimSpace(d.RetryDelay), "s")
 				if secs, parseErr := strconv.ParseFloat(clean, 64); parseErr == nil && secs > 0 {
-					return time.Duration(secs+1.5) * time.Second
+					return time.Duration((secs+1.5)*float64(time.Second)), true
 				}
 			}
 		}
-		if geminiErr.Error.Message != "" {
-			bodyStr = geminiErr.Error.Message + " " + bodyStr
+		if ge.Error.Message != "" {
+			bodyStr = ge.Error.Message + " " + bodyStr
+		}
+		return 0, false
+	}
+	var geminiObj geminiErrShape
+	if err := json.Unmarshal(bodyBytes, &geminiObj); err == nil {
+		if dur, ok := checkGeminiErr(geminiObj); ok {
+			return dur
+		}
+	} else {
+		var geminiArr []geminiErrShape
+		if err := json.Unmarshal(bodyBytes, &geminiArr); err == nil {
+			for _, item := range geminiArr {
+				if dur, ok := checkGeminiErr(item); ok {
+					return dur
+				}
+			}
 		}
 	}
 

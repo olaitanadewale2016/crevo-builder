@@ -5,12 +5,15 @@ const HTTPUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML
 
 // ProviderConfig holds configuration for an AI provider
 type ProviderConfig struct {
-	APIKey          string `json:"api_key"`
-	BaseURL         string `json:"base_url"`
-	Model           string `json:"model"`
-	MaxTokens       int    `json:"max_tokens"`
-	ReasoningEffort string `json:"reasoning_effort,omitempty"`
-	ProviderType    string `json:"provider_type,omitempty"` // "openai", "anthropic", "grok", or "deepseek"
+	APIKey             string   `json:"api_key"`
+	APIKeys            []string `json:"api_keys,omitempty"`
+	RotationStrategy   string   `json:"rotation_strategy,omitempty"`    // "round_robin", "least_used", or "failover"
+	KeyCooldownSeconds int      `json:"key_cooldown_seconds,omitempty"` // default: 60s
+	BaseURL            string   `json:"base_url"`
+	Model              string   `json:"model"`
+	MaxTokens          int      `json:"max_tokens"`
+	ReasoningEffort    string   `json:"reasoning_effort,omitempty"`
+	ProviderType       string   `json:"provider_type,omitempty"` // "openai", "anthropic", "grok", "deepseek", "gemini", etc.
 
 	// Token-aware context management
 	ContextWindow       int     `json:"context_window,omitempty"`       // Model's context window (default: 128000)
@@ -83,9 +86,23 @@ func (c *RequestConfig) Validate() error {
 		c.Agent.KeepRecentTurns = 6
 	}
 
+	// Ensure Agent.APIKey is populated if only APIKeys were passed
+	if c.Agent.APIKey == "" && len(c.Agent.APIKeys) > 0 {
+		c.Agent.APIKey = c.Agent.APIKeys[0]
+	}
+
 	// Summarizer falls back to agent config
 	if c.Summarizer.APIKey == "" {
 		c.Summarizer.APIKey = c.Agent.APIKey
+	}
+	if len(c.Summarizer.APIKeys) == 0 && len(c.Agent.APIKeys) > 0 {
+		c.Summarizer.APIKeys = append([]string(nil), c.Agent.APIKeys...)
+	}
+	if c.Summarizer.RotationStrategy == "" {
+		c.Summarizer.RotationStrategy = c.Agent.RotationStrategy
+	}
+	if c.Summarizer.KeyCooldownSeconds == 0 {
+		c.Summarizer.KeyCooldownSeconds = c.Agent.KeyCooldownSeconds
 	}
 	if c.Summarizer.BaseURL == "" {
 		c.Summarizer.BaseURL = c.Agent.BaseURL
@@ -100,6 +117,15 @@ func (c *RequestConfig) Validate() error {
 	// Suggestions falls back to agent config
 	if c.Suggestions.APIKey == "" {
 		c.Suggestions.APIKey = c.Agent.APIKey
+	}
+	if len(c.Suggestions.APIKeys) == 0 && len(c.Agent.APIKeys) > 0 {
+		c.Suggestions.APIKeys = append([]string(nil), c.Agent.APIKeys...)
+	}
+	if c.Suggestions.RotationStrategy == "" {
+		c.Suggestions.RotationStrategy = c.Agent.RotationStrategy
+	}
+	if c.Suggestions.KeyCooldownSeconds == 0 {
+		c.Suggestions.KeyCooldownSeconds = c.Agent.KeyCooldownSeconds
 	}
 	if c.Suggestions.BaseURL == "" {
 		c.Suggestions.BaseURL = c.Agent.BaseURL

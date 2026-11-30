@@ -11,6 +11,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/anthropics/anthropic-sdk-go/shared/constant"
 
+	"crevo-builder/internal/client/keypool"
 	"crevo-builder/internal/models"
 
 	"github.com/sirupsen/logrus"
@@ -47,14 +48,19 @@ var modelMappings = map[string]string{
 
 // Client implements AIProvider using Anthropic API
 type Client struct {
-	client        *anthropic.Client
-	model         string
-	maxTokens     int
-	logger        *logrus.Logger
-	retryConfig   RetryConfig
-	onRetry       RetryCallback
-	enableCaching bool
-	providerName  string
+	client           *anthropic.Client
+	baseURL          string
+	apiKeys          []string
+	rotationStrategy string
+	keyCooldown      time.Duration
+	poolScope        string
+	model            string
+	maxTokens        int
+	logger           *logrus.Logger
+	retryConfig      RetryConfig
+	onRetry          RetryCallback
+	enableCaching    bool
+	providerName     string
 }
 
 // Ensure Client implements AIProvider
@@ -76,22 +82,29 @@ func normalizeAnthropicBaseURL(raw string) string {
 	return strings.TrimRight(u, "/")
 }
 
-// NewClientWithRetry creates a client with custom retry configuration
-func NewClientWithRetry(cfg models.ProviderConfig, logger *logrus.Logger, retryConfig RetryConfig, onRetry RetryCallback) *Client {
-	// Build request options from config (like OpenAI client does)
+func buildAnthropicSDKClient(apiKey, normalizedBaseURL string) *anthropic.Client {
 	opts := []option.RequestOption{}
-
-	if cfg.APIKey != "" {
-		opts = append(opts, option.WithAPIKey(cfg.APIKey))
+	if apiKey != "" {
+		opts = append(opts, option.WithAPIKey(apiKey))
 	}
-	normalizedBaseURL := normalizeAnthropicBaseURL(cfg.BaseURL)
 	if normalizedBaseURL != "" {
 		opts = append(opts, option.WithBaseURL(normalizedBaseURL))
 	}
 	opts = append(opts, option.WithRequestTimeout(300*time.Second))
+	c := anthropic.NewClient(opts...)
+	return &c
+}
 
-	// Create client with options
-	anthropicClient := anthropic.NewClient(opts...)
+// NewClientWithRetry creates a client with custom retry configuration
+func NewClientWithRetry(cfg models.ProviderConfig, logger *logrus.Logger, retryConfig RetryConfig, onRetry RetryCallback) *Client {
+	allKeys := keypool.NormalizeKeys(cfg.APIKey, cfg.APIKeys)
+	primaryKey := cfg.APIKey
+	if primaryKey == "" && len(allKeys) > 0 {
+		primaryKey = allKeys[0]
+	}
+
+	normalizedBaseURL := normalizeAnthropicBaseURL(cfg.BaseURL)
+	anthropicClient := buildAnthropicSDKClient(primaryKey, normalizedBaseURL)
 
 	// Resolve model name
 	model := strings.TrimSpace(cfg.Model)
@@ -118,15 +131,29 @@ func NewClientWithRetry(cfg models.ProviderConfig, logger *logrus.Logger, retryC
 		providerName = "anthropic"
 	}
 
+	cooldown := keypool.DefaultCooldown
+	if cfg.KeyCooldownSeconds >= 5 {
+		cooldown = time.Duration(cfg.KeyCooldownSeconds) * time.Second
+	}
+	scope := strings.ToLower(normalizedBaseURL)
+	if scope == "" {
+		scope = "https://api.anthropic.com"
+	}
+
 	return &Client{
-		client:        &anthropicClient,
-		model:         model,
-		maxTokens:     maxTokens,
-		logger:        logger,
-		retryConfig:   retryConfig,
-		onRetry:       onRetry,
-		enableCaching: cfg.EnablePromptCaching,
-		providerName:  providerName,
+		client:           anthropicClient,
+		baseURL:          normalizedBaseURL,
+		apiKeys:          allKeys,
+		rotationStrategy: keypool.NormalizeStrategy(cfg.RotationStrategy),
+		keyCooldown:      cooldown,
+		poolScope:        scope,
+		model:            model,
+		maxTokens:        maxTokens,
+		logger:           logger,
+		retryConfig:      retryConfig,
+		onRetry:          onRetry,
+		enableCaching:    cfg.EnablePromptCaching,
+		providerName:     providerName,
 	}
 }
 
@@ -347,19 +374,52 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 		}
 	}
 
-	// Execute with retry logic
-	resp, err := models.RetryWithCallback(ctx, modelsRetryConfig, func() (*anthropic.Message, error) {
-		return c.client.Messages.New(ctx, params)
-	}, modelsRetryCallback, c.logger)
+	// Execute with multi-key rotation if multiple keys are configured, else single-key retry
+	callMessages := func(reqParams anthropic.MessageNewParams) (*anthropic.Message, error) {
+		if len(c.apiKeys) <= 1 {
+			return models.RetryWithCallback(ctx, modelsRetryConfig, func() (*anthropic.Message, error) {
+				return c.client.Messages.New(ctx, reqParams)
+			}, modelsRetryCallback, c.logger)
+		}
+		pool := keypool.Global()
+		selections := pool.SelectOrdered(c.poolScope, c.model, c.rotationStrategy, c.apiKeys, time.Now())
+		var lastResp *anthropic.Message
+		var lastErr error
+		for _, sel := range selections {
+			pool.Acquire(c.poolScope, sel.Key, time.Now())
+			cli := buildAnthropicSDKClient(sel.Key, c.baseURL)
+			lastResp, lastErr = cli.Messages.New(ctx, reqParams)
+			pool.Release(c.poolScope, sel.Key)
+			if lastErr == nil {
+				pool.MarkSuccess(c.poolScope, sel.Key)
+				return lastResp, nil
+			}
+			lowerErr := strings.ToLower(lastErr.Error())
+			if strings.Contains(lowerErr, "429") || strings.Contains(lowerErr, "rate_limit") || strings.Contains(lowerErr, "overloaded") || strings.Contains(lowerErr, "529") {
+				pool.MarkRateLimited(c.poolScope, sel.Key, c.keyCooldown, time.Now())
+				continue
+			}
+			if strings.Contains(lowerErr, "401") || strings.Contains(lowerErr, "403") || strings.Contains(lowerErr, "authentication_error") {
+				pool.MarkInvalid(c.poolScope, sel.Key, keypool.DefaultInvalidDuration, time.Now())
+				continue
+			}
+			if strings.Contains(lowerErr, "500") || strings.Contains(lowerErr, "502") || strings.Contains(lowerErr, "503") || strings.Contains(lowerErr, "504") {
+				pool.MarkRateLimited(c.poolScope, sel.Key, 15*time.Second, time.Now())
+				continue
+			}
+			break
+		}
+		return lastResp, lastErr
+	}
+
+	resp, err := callMessages(params)
 
 	if err != nil && hasUserImages(messages) && isVisionUnsupportedAnthropicErr(err.Error()) {
 		if c.logger != nil {
 			c.logger.WithError(err).Warnf("%s model %s rejected vision image blocks, retrying text-only", c.providerName, c.model)
 		}
 		params.Messages = c.convertMessagesWithVision(messages, false)
-		resp, err = models.RetryWithCallback(ctx, modelsRetryConfig, func() (*anthropic.Message, error) {
-			return c.client.Messages.New(ctx, params)
-		}, modelsRetryCallback, c.logger)
+		resp, err = callMessages(params)
 	}
 
 	duration := time.Since(startTime)
