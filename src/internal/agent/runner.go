@@ -689,6 +689,7 @@ func (r *Runner) RunWithImages(ctx context.Context, session *Session, goal strin
 	// Empty response / no-code nudges & excessive scan steering
 	emptyResponseNudged := false
 	noCodeNudges := 0
+	forceToolNextTurn := false
 	consecutiveReadOnlyTurns := 0
 	clarifyingReplyAccepted := false
 
@@ -727,8 +728,15 @@ func (r *Runner) RunWithImages(ctx context.Context, session *Session, goal strin
 		// Send thinking event at start to begin frontend timer
 		streamer.SendThinking("", iterationsRun)
 
-		// Call AI
-		response, err := provider.Chat(ctx, messages, tools)
+		// Call AI (enforce tool_choice="required" + focused code-writing tools if recovering from a no-tool text turn)
+		callCtx := ctx
+		callTools := tools
+		if forceToolNextTurn {
+			callCtx = models.WithForceToolCall(ctx)
+			callTools = filterCodeWritingTools(tools)
+			forceToolNextTurn = false
+		}
+		response, err := provider.Chat(callCtx, messages, callTools)
 		if err != nil {
 			// Treat as user cancellation ONLY when parent session ctx was cancelled (Stop / shutdown),
 			// never when an individual provider HTTP call timed out (DeadlineExceeded).
@@ -928,23 +936,32 @@ func (r *Runner) RunWithImages(ctx context.Context, session *Session, goal strin
 				}).Info("Accepting legitimate clarifying/conversational reply without starter build error")
 				break
 			}
-			if (!hasCodeChanges || isUneditedStarter) && noCodeNudges < 2 && (isUneditedStarter || iterationsRun <= 4) {
+			if (!hasCodeChanges || isUneditedStarter) && noCodeNudges < 3 && (isUneditedStarter || iterationsRun <= 4) {
 				noCodeNudges++
 				r.logger.WithFields(logrus.Fields{
 					"session_id":      session.ID,
 					"iteration":       iterationsRun,
 					"nudge_attempt":   noCodeNudges,
 					"unedited_starts": isUneditedStarter,
-				}).Warn("AI returned no tool calls before customizing root homepage, nudging to build website code")
+				}).Warn("AI returned no tool calls before customizing root homepage, nudging with forced tool calling")
 
-				nudgeMsg := "STOP: You have NOT created or edited any website source files yet (such as src/custom.css or src/pages/Home.tsx). Reading files or saving site memory alone does NOT complete the build! Use writeFiles/createFile to write the complete app styling, components, and pages, then run verifyBuild before giving your final response."
+				// Preserve strict assistant -> user alternation for Gemini/Anthropic
+				if strings.TrimSpace(response.Content) != "" {
+					messages = append(messages, models.Message{
+						Role:    "assistant",
+						Content: response.Content,
+					})
+				}
+
+				nudgeMsg := "STOP: Do NOT reply with plans, image descriptions, or markdown code blocks! You MUST invoke `createFile` (preferred for single clean TSX/CSS files) or `writeFiles` RIGHT NOW to write `src/custom.css` and `src/pages/Home.tsx`, then call `verifyBuild`."
 				if hasCodeChanges && isUneditedStarter {
-					nudgeMsg = "STOP: Your root homepage ('/') still renders the starter template placeholder ('Welcome to Your Website'). You MUST update src/pages/Home.tsx (or update the '/' route in src/routes.tsx) with the complete customized homepage requested by the user, then run verifyBuild before finishing."
+					nudgeMsg = "STOP: Your root homepage ('/') still renders the starter template placeholder ('Welcome to Your Website'). Invoke `createFile` or `writeFiles` RIGHT NOW to write the complete customized `src/pages/Home.tsx` (or register the landing component on '/' in `src/routes.tsx`), then run `verifyBuild`."
 				}
 				messages = append(messages, models.Message{
 					Role:    "user",
 					Content: nudgeMsg,
 				})
+				forceToolNextTurn = true
 				continue
 			}
 
@@ -1761,9 +1778,8 @@ func (r *Runner) RunWithImages(ctx context.Context, session *Session, goal strin
 			failMsg = strings.TrimSpace(lastAIContent) + "\n\n*(Note: No website pages were built yet. Please resend your build instructions to generate the website.)*"
 		}
 		session.Error = failMsg
-		lastAIContent = failMsg
+		lastAIContent = "" // Prevent duplicate assistant entry in SendComplete; SendError emits canonical message once
 		streamer.SendStatus("failed", "AI did not customize the website home page")
-		streamer.SendMessage(lastAIContent)
 		streamer.SendError("AI finished without customizing website home page")
 	} else if lastAIContent == "" {
 		lastAIContent = "I've reviewed your request. Please specify which pages or components you'd like to update."
@@ -2196,4 +2212,27 @@ func isInternalToolChatter(content string) bool {
 		}
 	}
 	return strings.Contains(content, "```")
+}
+
+// filterCodeWritingTools narrows the tool list to direct code-writing & verification tools
+// when forcing execution after a no-tool text response on an unedited starter workspace.
+func filterCodeWritingTools(tools []models.ToolDefinition) []models.ToolDefinition {
+	allowed := map[string]bool{
+		"createFile":  true,
+		"writeFiles":  true,
+		"editFile":    true,
+		"readFile":    true,
+		"readFiles":   true,
+		"verifyBuild": true,
+	}
+	filtered := make([]models.ToolDefinition, 0, len(allowed))
+	for _, t := range tools {
+		if allowed[t.Name] {
+			filtered = append(filtered, t)
+		}
+	}
+	if len(filtered) == 0 {
+		return tools
+	}
+	return filtered
 }

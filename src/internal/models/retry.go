@@ -180,3 +180,23 @@ func CalculateExpectedDelays(cfg RetryConfig) []time.Duration {
 	}
 	return delays
 }
+
+type forceToolCallContextKey struct{}
+
+// WithForceToolCall requests tool_choice="required" on a single Provider.Chat call
+// (used when recovering from an unedited-workspace no-tool text response).
+func WithForceToolCall(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, forceToolCallContextKey{}, true)
+}
+
+// ShouldForceToolCall reports whether tool_choice="required" was requested via context.
+func ShouldForceToolCall(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(forceToolCallContextKey{}).(bool)
+	return v
+}

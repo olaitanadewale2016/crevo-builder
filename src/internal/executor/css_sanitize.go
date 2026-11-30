@@ -48,11 +48,12 @@ var shadcnColorVars = map[string]bool{
 }
 
 var (
-	googleFontImportRe = regexp.MustCompile(`(?im)^\s*@import\s+(?:url\(\s*)?["']?(https://fonts\.googleapis\.com/[^"'\)\s;]+)["']?\s*\)?\s*;\s*$`)
-	cssVarDeclRe       = regexp.MustCompile(`(?i)(--([a-z0-9-]+)\s*:\s*)([^;{}]+)(;)`)
-	hslFuncRe          = regexp.MustCompile(`(?i)^hsla?\(\s*([^)]+)\s*\)$`)
-	rgbFuncRe          = regexp.MustCompile(`(?i)^rgba?\(\s*([^)]+)\s*\)$`)
-	rootOrDarkBlockRe  = regexp.MustCompile(`(?s)((?::root|\.dark)\s*\{)([^}]*)(\})`)
+	googleFontImportRe  = regexp.MustCompile(`(?im)^\s*@import\s+(?:url\(\s*)?["']?(https://fonts\.googleapis\.com/[^"'\)\s;]+)["']?\s*\)?\s*;\s*$`)
+	legacyTailwindDirRe = regexp.MustCompile(`(?im)^\s*@tailwind\s+(?:base|components|utilities)\s*;\s*\r?\n?`)
+	cssVarDeclRe        = regexp.MustCompile(`(?i)(--([a-z0-9-]+)\s*:\s*)([^;{}]+)(;)`)
+	hslFuncRe           = regexp.MustCompile(`(?i)^hsla?\(\s*([^)]+)\s*\)$`)
+	rgbFuncRe           = regexp.MustCompile(`(?i)^rgba?\(\s*([^)]+)\s*\)$`)
+	rootOrDarkBlockRe   = regexp.MustCompile(`(?s)((?::root|\.dark)\s*\{)([^}]*)(\})`)
 )
 
 func isCustomCSSPath(path string) bool {
@@ -65,6 +66,12 @@ func isCustomCSSPath(path string) bool {
 // 2. Converts hex (#...), rgb(...), and hsl(...) values on shadcn color variables into raw HSL triplets (e.g., "239 84% 67%").
 func sanitizeCustomCSS(content string, workspacePath string) (string, int) {
 	fixes := 0
+
+	// 0. Strip legacy Tailwind v3 @tailwind base/components/utilities directives in Tailwind v4 custom.css
+	if legacyTailwindDirRe.MatchString(content) {
+		content = legacyTailwindDirRe.ReplaceAllString(content, "")
+		fixes++
+	}
 
 	// 1. Hoist Google Fonts @import lines into index.html <head>
 	matches := googleFontImportRe.FindAllStringSubmatch(content, -1)

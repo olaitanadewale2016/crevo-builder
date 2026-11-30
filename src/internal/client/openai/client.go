@@ -45,6 +45,7 @@ type Client struct {
 	tokenCapStripped            bool
 	extraContentStripped        bool
 	visionUnsupported           bool
+	forceToolCallUnsupported    bool
 	resolvedEndpoint            string
 }
 
@@ -55,6 +56,7 @@ type chatRequest struct {
 	Model               string        `json:"model"`
 	Messages            []chatMessage `json:"messages"`
 	Tools               []chatTool    `json:"tools,omitempty"`
+	ToolChoice          interface{}   `json:"tool_choice,omitempty"`
 	MaxTokens           int           `json:"max_tokens,omitempty"`
 	MaxCompletionTokens int           `json:"max_completion_tokens,omitempty"`
 	ReasoningEffort     string        `json:"reasoning_effort,omitempty"`
@@ -433,6 +435,7 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 	cachedTokenCapStripped := c.tokenCapStripped
 	cachedExtraContentStripped := c.extraContentStripped
 	cachedVisionUnsupported := c.visionUnsupported
+	cachedForceToolCallUnsupported := c.forceToolCallUnsupported
 	cachedResolvedEndpoint := c.resolvedEndpoint
 	c.negMu.Unlock()
 
@@ -498,6 +501,8 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 		endpoint = cachedResolvedEndpoint
 	}
 	v1Fallback := buildV1FallbackEndpoint(c.baseURL)
+	hasAttachedImages := hasMultipartUserImages(chatMessages)
+	forceToolCall := models.ShouldForceToolCall(ctx) && len(chatTools) > 0 && !cachedForceToolCallUnsupported
 
 	startTime := time.Now()
 
@@ -511,6 +516,9 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 			Model:    candidateModel,
 			Messages: chatMessages,
 			Tools:    chatTools,
+		}
+		if forceToolCall {
+			reqPayload.ToolChoice = "required"
 		}
 		if !cachedTokenCapStripped && c.maxTokens > 0 {
 			effectiveMaxTokens := c.maxTokens
@@ -543,7 +551,7 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 				case "high":
 					reqPayload.ReasoningEffort = "high"
 				case "low":
-					if isGemini25 && !isGemini25Pro && len(chatTools) > 0 {
+					if isGemini25 && !isGemini25Pro && len(chatTools) > 0 && !hasAttachedImages {
 						reqPayload.ReasoningEffort = "none"
 					} else if cachedMinimalUnsupported || isGemini25 {
 						reqPayload.ReasoningEffort = "low"
@@ -551,7 +559,7 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 						reqPayload.ReasoningEffort = "minimal"
 					}
 				default: // "medium" or ""
-					if isGemini25 && !isGemini25Pro && len(chatTools) > 0 {
+					if isGemini25 && !isGemini25Pro && len(chatTools) > 0 && !hasAttachedImages {
 						reqPayload.ReasoningEffort = "none"
 					} else {
 						reqPayload.ReasoningEffort = "low"
@@ -595,6 +603,7 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 		tokenCapStripped := cachedTokenCapStripped
 		extraContentStripped := cachedExtraContentStripped
 		visionUnsupported := cachedVisionUnsupported
+		forceToolCallUnsupported := cachedForceToolCallUnsupported
 		v1Retried := v1Fallback != "" && endpoint == v1Fallback
 		activeEndpoint := endpoint
 
@@ -904,6 +913,17 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 							c.negMu.Unlock()
 							if c.logger != nil {
 								c.logger.Warnf("Model %s rejected multimodal image input (%d), retrying text-only", candidateModel, httpResp.StatusCode)
+							}
+						} else if !forceToolCallUnsupported && reqPayload.ToolChoice != nil &&
+							(strings.Contains(lowerErr, "tool_choice") || strings.Contains(lowerErr, "function_calling") || strings.Contains(lowerErr, "required")) {
+							forceToolCallUnsupported = true
+							reqPayload.ToolChoice = nil
+							mutated = true
+							c.negMu.Lock()
+							c.forceToolCallUnsupported = true
+							c.negMu.Unlock()
+							if c.logger != nil {
+								c.logger.Warnf("Model %s rejected tool_choice=required (%d), retrying with default tool_choice", candidateModel, httpResp.StatusCode)
 							}
 						} else if reqPayload.ReasoningEffort == "minimal" && !minimalUnsupported {
 							minimalUnsupported = true

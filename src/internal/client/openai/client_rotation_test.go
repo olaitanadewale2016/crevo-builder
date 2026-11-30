@@ -322,3 +322,76 @@ func TestGeminiMalformedFunctionCallAutoRecoversWithCreateFile(t *testing.T) {
 	}
 }
 
+func TestGeminiForceToolCallAndVisionReasoning(t *testing.T) {
+	var mu sync.Mutex
+	var capturedToolChoice interface{}
+	var capturedEffort string
+	var capturedHasImage bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ToolChoice      interface{} `json:"tool_choice"`
+			ReasoningEffort string      `json:"reasoning_effort"`
+			Messages        []struct {
+				Content interface{} `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+
+		mu.Lock()
+		capturedToolChoice = body.ToolChoice
+		capturedEffort = body.ReasoningEffort
+		for _, m := range body.Messages {
+			if arr, ok := m.Content.([]interface{}); ok && len(arr) > 1 {
+				capturedHasImage = true
+			}
+		}
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"tool_calls","index":0,"message":{"role":"assistant","tool_calls":[{"id":"call_img_1","type":"function","function":{"name":"createFile","arguments":"{\"path\":\"src/pages/Home.tsx\",\"content\":\"export default function Home(){return null;}\"}"}}]}}],"usage":{"prompt_tokens":50,"completion_tokens":20,"total_tokens":70}}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClientWithConfig(models.ProviderConfig{
+		APIKey:          "key-1",
+		BaseURL:         srv.URL,
+		Model:           "gemini-2.5-flash",
+		MaxTokens:       8192,
+		ReasoningEffort: "medium",
+		ProviderType:    "gemini",
+	}, nil)
+	cli.keyPool = keypool.New()
+
+	ctx := models.WithForceToolCall(context.Background())
+	msgs := []models.Message{{
+		Role:    "user",
+		Content: "Clone this UI screenshot",
+		Images: []models.ImageAttachment{{
+			Filename:   "ui.png",
+			MimeType:   "image/png",
+			DataBase64: "iVBORw0KGgo=",
+		}},
+	}}
+	tools := []models.ToolDefinition{
+		{Name: "createFile", Description: "write file", Parameters: map[string]interface{}{"type": "object"}},
+	}
+
+	resp, err := cli.Chat(ctx, msgs, tools)
+	if err != nil {
+		t.Fatalf("expected vision + force tool call to succeed, got %v", err)
+	}
+	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Name != "createFile" {
+		t.Fatalf("expected createFile tool call, got %+v", resp.ToolCalls)
+	}
+	if capturedToolChoice != "required" {
+		t.Fatalf("expected tool_choice=required when WithForceToolCall set, got %v", capturedToolChoice)
+	}
+	if capturedEffort != "low" {
+		t.Fatalf("expected reasoning_effort=low when reference image attached, got %q", capturedEffort)
+	}
+	if !capturedHasImage {
+		t.Fatalf("expected multipart image_url payload to be sent to Gemini")
+	}
+}
+

@@ -244,7 +244,10 @@ func SanitizePublicError(raw string) string {
 
 	// AI returned without writing website files
 	if strings.Contains(lower, "without writing website code") ||
-		strings.Contains(lower, "did not generate any website code") {
+		strings.Contains(lower, "did not generate any website code") ||
+		strings.Contains(lower, "without customizing") ||
+		strings.Contains(lower, "did not generate a customized") ||
+		strings.Contains(lower, "starter template was not updated") {
 		return "We couldn't generate the page changes on that attempt. Please try rephrasing or retrying your prompt."
 	}
 

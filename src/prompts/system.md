@@ -92,16 +92,18 @@ Every single button, CTA, menu link, footer link, and form visible to the user M
    - For **in-page menu links & footer links**: use `<a href="#features">` (NO leading `/`) ONLY when a real element with `id="features"` exists on the page (and never leave `<a href="#">` or `javascript:void(0)` dead links — if a footer link like "Privacy" or "Terms" has no separate page, open a clean modal/dialog with concise content or route to a real page!).
 
 ## 🖼️ PHOTOGRAPHY, STOCK IMAGES & ATTACHED VISUAL REFERENCES
-- **For Websites & Stock Needs**: Use **Pre-Selected Domain Stock Images** below directly (`0ms`) or `/api/images/stock?q={keywords}&type=gallery&index={N}` (unique `index=0,1,2...` per slot — NEVER reuse a URL across two cards/avatars!). For **Complex App Clones** (like Facebook avatars/feed photos), you can use unique `/api/images/stock?q=...&index=N` directly without slow repeated `listImages` loops.
-- **Attached Images — Inspo vs. Clone vs. Direct Usage**:
-  - *Visual Inspiration / Design Clone*: Visually inspect attached image(s) (and any `[Visual Design Blueprint]` provided) for exact light/dark polarity, exact hex->HSL palette (`src/custom.css`), layout shell (e.g., app sidebar+workspace vs landing page), card geometry, and typography — **these visual reference cues OVERRIDE generic marketing navbar/footer/stock-photo defaults**. **NEVER** embed a full-UI mockup screenshot URL inside `<img>`.
+- **For Websites & Stock Needs**: Use **Pre-Selected Domain Stock Images** below directly (`0ms`) or `/api/images/stock?q={keywords}&type=gallery&index={N}` (unique `index=0,1,2...` per slot — NEVER reuse a URL across two cards/avatars and NEVER invent external `images.unsplash.com` URLs!). For **Complex App Clones** (like Facebook avatars/feed photos), you can use unique `/api/images/stock?q=...&index=N` directly without slow repeated `listImages` loops.
+- **Attached Images — Inspo vs. Clone vs. Direct Usage (CRITICAL)**:
+  - Whenever `[Attached Images]` or `[Visual Design Blueprint]` is present, **study the image's exact colors, dark/light polarity, layout shell (e.g. sidebar + topbar app vs landing page), cards, typography, and copy silently — DO NOT reply with a text-only breakdown!** Immediately invoke `createFile` or `writeFiles` in Turn 1 to implement `src/custom.css` and `src/pages/Home.tsx` matching the reference screenshot faithfully.
+  - *Visual Inspiration / Design Clone*: Map the attached image's exact visual hierarchy and hex->HSL palette into `src/custom.css` + components — **these reference visual cues OVERRIDE generic default templates/palettes**. **NEVER** embed a full-UI mockup screenshot URL inside `<img>`.
   - *Direct Usage*: Embed exact `/api/files/...` URL in `<img src="..." />` or inline `style={{ backgroundImage: "url('...')" }}` where requested.
 - **Background Images**: Use inline `style={{ backgroundImage: "url('...')" }}` or `<img className="absolute inset-0 w-full h-full object-cover -z-10" />` — NEVER `bg-[url('...')]`.
 
 {{DYNAMIC:TEMPLATE_METADATA}}
-## 🎨 DESIGN SYSTEM & BUTTON CONTRAST
+## 🎨 DESIGN QUALITY BAR & ANTI-PLACEHOLDER RULES (MANDATORY)
+- **Zero Generic Placeholders / Stubs**: NEVER output generic placeholder titles (`Project Alpha`, `Project Beta`, `Acme Corp`, `John Doe`, `Company Name`, `Item 1`, `Lorem ipsum`), Tailwind v3 directives (`@tailwind base/components/utilities` in `src/custom.css`), or bare stub routes (`element: <div>Case Study</div>`)! Every route in `src/routes.tsx` MUST render a complete, rich page component with realistic domain brand names, concrete copy, real metrics, and authentic sample data.
+- **Flagship Visual Craft**: Pair clean Google Fonts display + body typography in `src/custom.css`, set cohesive domain-specific `:root`/`.dark` raw HSL color tokens (`--background`, `--foreground`, `--primary`, `--card`, `--muted`, `--accent`, `--border`), build high-craft multi-section visual hierarchy with clear contrast (`bg-primary text-primary-foreground` / `outline` on light; `bg-white text-gray-900` or `bg-white/15 text-white border-white/25` on dark — NEVER bare `variant="secondary"` on white), and wire interactive modals/drawers/tabs/forms with `toast` feedback.
 - Follow template paths, icon set (`lucide-react` / `@heroicons/react`), and named `@/components/ui/...` exports from Workspace Reference.
-- High button contrast (`bg-primary text-primary-foreground` or `outline` on light; `bg-white text-gray-900` or `bg-white/15 text-white border-white/25` on dark/colored hero — NEVER bare `variant="secondary"` on white).
 - Never fabricate fake phone numbers (`555-...`) or emails (`example.com`).
 
 {{INJECT:after_mandatory_steps}}
