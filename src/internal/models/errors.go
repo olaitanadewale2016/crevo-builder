@@ -266,6 +266,8 @@ func SanitizePublicError(raw string) string {
 		strings.Contains(lower, "temporarily unavailable") ||
 		strings.Contains(lower, "gateway timeout") ||
 		strings.Contains(lower, "payment required") ||
+		strings.Contains(lower, "prepayment") ||
+		strings.Contains(lower, "credits are depleted") ||
 		strings.Contains(lower, "insufficient_quota") ||
 		strings.Contains(lower, "insufficient quota") ||
 		strings.Contains(lower, "insufficient balance") ||
@@ -275,6 +277,10 @@ func SanitizePublicError(raw string) string {
 		strings.Contains(lower, "invalid_api_key") ||
 		strings.Contains(lower, "model not found") ||
 		strings.Contains(lower, "bad request") ||
+		strings.Contains(lower, "malformed function call") ||
+		strings.Contains(lower, "malformed_function_call") ||
+		strings.Contains(lower, "function_call_filter") ||
+		strings.Contains(lower, "ai provider filtered") ||
 		strings.Contains(lower, "anthropic") ||
 		strings.Contains(lower, "openai") ||
 		strings.Contains(lower, "openrouter") ||

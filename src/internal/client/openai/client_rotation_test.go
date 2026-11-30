@@ -173,10 +173,152 @@ func TestGeminiDailyQuotaFailoverToSiblingModel(t *testing.T) {
 		t.Fatalf("expected sibling model gemini-2.5-flash-lite to remain healthy when primary model RPD exhausted")
 	}
 
-	// Verify model fallback pool ordering for official Gemini
+	// Verify model fallback pool ordering for official Gemini (active non-deprecated buckets)
 	poolModels := getModelFallbackPool("gemini-2.5-flash", scope)
 	if len(poolModels) < 2 || poolModels[0] != "gemini-2.5-flash" {
 		t.Fatalf("expected primary model first in Gemini fallback pool, got %v", poolModels)
+	}
+	for _, m := range poolModels {
+		if m == "gemini-2.0-flash" || m == "gemini-2.0-flash-lite" {
+			t.Fatalf("deprecated Gemini 2.0 model must not appear in fallback pool: %v", poolModels)
+		}
+	}
+}
+
+func TestGeminiMixed429And402And503FailsOverToHealthyKey(t *testing.T) {
+	var mu sync.Mutex
+	seenAuth := []string{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		mu.Lock()
+		seenAuth = append(seenAuth, auth)
+		mu.Unlock()
+
+		switch auth {
+		case "key-rpd-429":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`[{"error":{"code":429,"message":"Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20"}}]`))
+		case "key-prepay-402":
+			w.WriteHeader(http.StatusPaymentRequired)
+			_, _ = w.Write([]byte(`[{"error":{"code":402,"message":"Your prepayment credits are depleted.","status":"RESOURCE_EXHAUSTED"}}]`))
+		case "key-overload-503":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":503,"message":"Service temporarily experiencing high demand"}}`))
+		case "key-healthy":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Generated cleanly"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`))
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := models.ProviderConfig{
+		APIKey:             "key-rpd-429",
+		APIKeys:            []string{"key-rpd-429", "key-prepay-402", "key-overload-503", "key-healthy"},
+		RotationStrategy:   keypool.StrategyFailover,
+		KeyCooldownSeconds: 60,
+		BaseURL:            srv.URL,
+		Model:              "gemini-2.5-flash",
+		MaxTokens:          1024,
+		ProviderType:       "gemini",
+	}
+
+	cli := NewClientWithConfig(cfg, nil)
+	cli.keyPool = keypool.New()
+
+	resp, err := cli.Chat(context.Background(), []models.Message{{Role: "user", Content: "Build site"}}, nil)
+	if err != nil {
+		t.Fatalf("expected failover across 429/402/503 to key-healthy, got err=%v", err)
+	}
+	if resp.Content != "Generated cleanly" {
+		t.Fatalf("unexpected content: %q", resp.Content)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenAuth) != 4 || seenAuth[3] != "key-healthy" {
+		t.Fatalf("expected failover sequence through 4 keys to key-healthy, got %v", seenAuth)
+	}
+
+	// Verify HTTP 402 key stays quarantined on follow-up turn
+	seenAuth = nil
+	if _, err := cli.Chat(context.Background(), []models.Message{{Role: "user", Content: "Turn 2"}}, nil); err != nil {
+		t.Fatalf("second turn failed: %v", err)
+	}
+	if len(seenAuth) != 1 || seenAuth[0] != "key-healthy" {
+		t.Fatalf("expected direct routing to key-healthy after 402 quarantine, got %v", seenAuth)
+	}
+}
+
+func TestGeminiMalformedFunctionCallAutoRecoversWithCreateFile(t *testing.T) {
+	var mu sync.Mutex
+	attempts := 0
+	var secondReqTools []string
+	var secondReqEffort string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ReasoningEffort string `json:"reasoning_effort"`
+			Tools           []struct {
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			} `json:"tools"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+
+		mu.Lock()
+		attempts++
+		cur := attempts
+		if cur == 2 {
+			secondReqEffort = body.ReasoningEffort
+			for _, tl := range body.Tools {
+				secondReqTools = append(secondReqTools, tl.Function.Name)
+			}
+		}
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if cur == 1 {
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"function_call_filter: MALFORMED_FUNCTION_CALL","index":0,"message":{"role":"assistant"}}],"usage":{"prompt_tokens":100,"completion_tokens":0,"total_tokens":100}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"tool_calls","index":0,"message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"createFile","arguments":"{\"path\":\"src/pages/Home.tsx\",\"content\":\"export default function Home(){return null;}\"}"}}]}}],"usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150}}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClientWithConfig(models.ProviderConfig{
+		APIKey:          "key-1",
+		BaseURL:         srv.URL,
+		Model:           "gemini-2.5-flash",
+		MaxTokens:       8192,
+		ReasoningEffort: "medium",
+		ProviderType:    "gemini",
+	}, nil)
+	cli.keyPool = keypool.New()
+
+	tools := []models.ToolDefinition{
+		{Name: "writeFiles", Description: "batch write", Parameters: map[string]interface{}{"type": "object"}},
+		{Name: "createFile", Description: "single write", Parameters: map[string]interface{}{"type": "object"}},
+		{Name: "verifyBuild", Description: "build", Parameters: map[string]interface{}{"type": "object"}},
+	}
+
+	resp, err := cli.Chat(context.Background(), []models.Message{{Role: "user", Content: "Build home page"}}, tools)
+	if err != nil {
+		t.Fatalf("expected automatic recovery from MALFORMED_FUNCTION_CALL, got err=%v", err)
+	}
+	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Name != "createFile" {
+		t.Fatalf("expected recovered createFile tool call, got %+v", resp.ToolCalls)
+	}
+	if secondReqEffort != "none" {
+		t.Fatalf("expected reasoning_effort=none on Gemini 2.5 Flash recovery retry, got %q", secondReqEffort)
+	}
+	for _, tl := range secondReqTools {
+		if tl == "writeFiles" {
+			t.Fatalf("expected writeFiles to be pruned in favor of single-file createFile on recovery retry, got %v", secondReqTools)
+		}
 	}
 }
 

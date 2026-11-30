@@ -1752,6 +1752,7 @@ func (r *Runner) RunWithImages(ctx context.Context, session *Session, goal strin
 		return nil
 	} else if !isCustomizedApp {
 		session.SetStatus(models.StatusFailed)
+		session.SetBuildResult(false, "AI did not customize the website home page")
 		failMsg := "The AI did not generate a customized home page (the starter template was not updated). Please resend your prompt or try a different AI model."
 		if hasCodeChanges {
 			failMsg = "The AI modified helper or styling files but did not update the home page ('/'). Please resend your instructions so the full website is built."

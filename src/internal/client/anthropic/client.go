@@ -399,7 +399,7 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 				pool.MarkRateLimited(c.poolScope, sel.Key, c.keyCooldown, time.Now())
 				continue
 			}
-			if strings.Contains(lowerErr, "401") || strings.Contains(lowerErr, "403") || strings.Contains(lowerErr, "authentication_error") {
+			if strings.Contains(lowerErr, "401") || strings.Contains(lowerErr, "402") || strings.Contains(lowerErr, "403") || strings.Contains(lowerErr, "authentication_error") || strings.Contains(lowerErr, "payment required") || strings.Contains(lowerErr, "prepayment") || strings.Contains(lowerErr, "credits are depleted") {
 				pool.MarkInvalid(c.poolScope, sel.Key, keypool.DefaultInvalidDuration, time.Now())
 				continue
 			}

@@ -1387,9 +1387,9 @@ func (s *Server) runAgent(ctx context.Context, session *agent.Session, goal stri
 		if templateName == "" {
 			templateName = selectedTemplate // Fall back to ID if name not provided
 		}
-		initialGoal = fmt.Sprintf("%s\n\n(Note: The '%s' template is already loaded in this workspace. Do NOT read boilerplate files. Immediately write src/custom.css, components, and src/pages/Home.tsx in Turn 1 via writeFiles, then run verifyBuild.)", goal, templateName)
+		initialGoal = fmt.Sprintf("%s\n\n(Note: The '%s' template is already loaded in this workspace. Do NOT read boilerplate files. Immediately write src/custom.css, components, and src/pages/Home.tsx via writeFiles or createFile one file at a time, then run verifyBuild.)", goal, templateName)
 	} else if workspaceHasFiles(workspacePath) {
-		initialGoal = fmt.Sprintf("%s\n\n(Note: The fresh starter workspace is already loaded. Do NOT read boilerplate files or the placeholder Home.tsx. Immediately overwrite src/pages/Home.tsx and src/custom.css (plus components/routes as needed) in Turn 1 via writeFiles, then run verifyBuild once complete.)", goal)
+		initialGoal = fmt.Sprintf("%s\n\n(Note: The fresh starter workspace is already loaded. Do NOT read boilerplate files or the placeholder Home.tsx. Immediately overwrite src/pages/Home.tsx and src/custom.css (plus components/routes as needed) via writeFiles or createFile one file at a time, then run verifyBuild once complete.)", goal)
 	} else {
 		initialGoal = fmt.Sprintf("%s\n\n(Note: No template was pre-selected. You MUST call fetchTemplates first to see available templates, then select the most appropriate one using useTemplate before doing any other work.)", goal)
 	}

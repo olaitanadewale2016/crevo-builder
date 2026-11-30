@@ -332,7 +332,7 @@ Be concise. Preserve all file names and specific design choices.`, conversation.
 				pool.MarkRateLimited(scope, sel.Key, s.keyCooldown, time.Now())
 				continue
 			}
-			if strings.Contains(lowerErr, "401") || strings.Contains(lowerErr, "403") || strings.Contains(lowerErr, "api_key_invalid") {
+			if strings.Contains(lowerErr, "401") || strings.Contains(lowerErr, "402") || strings.Contains(lowerErr, "403") || strings.Contains(lowerErr, "api_key_invalid") || strings.Contains(lowerErr, "payment required") || strings.Contains(lowerErr, "prepayment") || strings.Contains(lowerErr, "credits are depleted") {
 				pool.MarkInvalid(scope, sel.Key, keypool.DefaultInvalidDuration, time.Now())
 				continue
 			}

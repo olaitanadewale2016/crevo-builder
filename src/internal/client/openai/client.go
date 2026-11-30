@@ -58,6 +58,7 @@ type chatRequest struct {
 	MaxTokens           int           `json:"max_tokens,omitempty"`
 	MaxCompletionTokens int           `json:"max_completion_tokens,omitempty"`
 	ReasoningEffort     string        `json:"reasoning_effort,omitempty"`
+	Temperature         *float64      `json:"temperature,omitempty"`
 }
 
 type chatMessage struct {
@@ -228,8 +229,9 @@ func getModelFallbackPool(currentModel string, baseURL string) []string {
 		for _, fallback := range []string{
 			"gemini-2.5-flash-lite",
 			"gemini-2.5-flash",
-			"gemini-2.0-flash",
-			"gemini-2.0-flash-lite",
+			"gemini-3.5-flash-lite",
+			"gemini-3.5-flash",
+			"gemini-3.8-flash",
 		} {
 			if !seen[fallback] {
 				seen[fallback] = true
@@ -241,7 +243,7 @@ func getModelFallbackPool(currentModel string, baseURL string) []string {
 
 	// Only if no model was specified at all do we provide a sensible default:
 	if isOfficialGemini || strings.Contains(strings.ToLower(baseURL), "gemini") {
-		return []string{"gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.0-flash-lite"}
+		return []string{"gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash"}
 	}
 	if strings.Contains(baseURL, "openrouter.ai") {
 		return []string{"openrouter/free"}
@@ -531,21 +533,29 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 			effortLower := strings.ToLower(strings.TrimSpace(c.reasoningEffort))
 			if isGeminiOrThinkingModel(candidateModel) {
 				// Prevent thinking models (gemini-2.5/3/4, gemma-4, thinking, hydrogen) from burning
-				// 20-50s of hidden reasoning tokens on routine/medium turns.
-				// Note: Gemini 2.5 OpenAI-compat accepts "none"/"low"/"medium"/"high" (not "minimal"),
-				// whereas Gemini 3+ accepts "minimal". Using "low" for Gemini 2.5 avoids a wasted 400 probe.
-				isGemini25 := strings.Contains(strings.ToLower(candidateModel), "gemini-2.5")
+				// 20-50s of hidden reasoning tokens or corrupting large JSON tool call arguments.
+				// Gemini 2.5 Flash/Flash-Lite support "none" (zero thinking overhead on tool calls when not high effort);
+				// Gemini 2.5 Pro and Gemini 3+ keep "low"/"minimal".
+				lowerCand := strings.ToLower(candidateModel)
+				isGemini25 := strings.Contains(lowerCand, "gemini-2.5")
+				isGemini25Pro := isGemini25 && strings.Contains(lowerCand, "pro")
 				switch effortLower {
 				case "high":
 					reqPayload.ReasoningEffort = "high"
 				case "low":
-					if cachedMinimalUnsupported || isGemini25 {
+					if isGemini25 && !isGemini25Pro && len(chatTools) > 0 {
+						reqPayload.ReasoningEffort = "none"
+					} else if cachedMinimalUnsupported || isGemini25 {
 						reqPayload.ReasoningEffort = "low"
 					} else {
 						reqPayload.ReasoningEffort = "minimal"
 					}
 				default: // "medium" or ""
-					reqPayload.ReasoningEffort = "low"
+					if isGemini25 && !isGemini25Pro && len(chatTools) > 0 {
+						reqPayload.ReasoningEffort = "none"
+					} else {
+						reqPayload.ReasoningEffort = "low"
+					}
 				}
 			} else if supportsReasoningEffort(candidateModel) {
 				// OpenAI/DeepSeek/xAI reasoning models: keep "low" on routine/follow-up turns unless "high" is explicitly requested
@@ -555,6 +565,13 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 					reqPayload.ReasoningEffort = "low"
 				}
 			}
+		}
+
+		// Gemini tool-calling reliability: use low sampling temperature (0.2) to avoid malformed JSON quotes/escaping
+		// on large TSX/CSS createFile/writeFiles payloads while preserving UI copy quality.
+		if isGeminiEndpoint && len(chatTools) > 0 {
+			geminiToolTemp := 0.2
+			reqPayload.Temperature = &geminiToolTemp
 		}
 
 		reqBodyBytes, err := json.Marshal(reqPayload)
@@ -659,12 +676,14 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 			}
 
 			fatalModelErr := false
+			malformedHintAdded := false
 			for keyStep, sel := range keysThisWave {
 				if success || fatalModelErr {
 					break
 				}
 
-				// Allow up to 4 in-place parameter self-healing retries (400/422/404 v1Fallback) on the same key
+				malformedRetries := 0
+				// Allow up to 4 in-place parameter self-healing retries (400/422/404 v1Fallback/MALFORMED_FUNCTION_CALL) on the same key
 				for negAttempt := 0; negAttempt < 5; negAttempt++ {
 					select {
 					case <-ctx.Done():
@@ -745,6 +764,35 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 							finishReason := cr.Choices[0].FinishReason
 							if strings.Contains(finishReason, "MALFORMED_FUNCTION_CALL") && len(cr.Choices[0].Message.ToolCalls) == 0 {
 								lastErr = fmt.Errorf("AI provider filtered malformed function call: %s", finishReason)
+								if malformedRetries < 2 {
+									malformedRetries++
+									zeroTemp := 0.0
+									reqPayload.Temperature = &zeroTemp
+									if !reasoningStripped {
+										lowerCand := strings.ToLower(candidateModel)
+										if strings.Contains(lowerCand, "gemini-2.5") && !strings.Contains(lowerCand, "pro") {
+											reqPayload.ReasoningEffort = "none"
+										} else if !minimalUnsupported && !strings.Contains(lowerCand, "gemini-2.5") {
+											reqPayload.ReasoningEffort = "minimal"
+										}
+									}
+									reqPayload.Tools = pruneWriteFilesIfCreateFileExists(reqPayload.Tools)
+									if !malformedHintAdded {
+										malformedHintAdded = true
+										hintText := "SYSTEM RECOVERY: Your previous tool call failed JSON validation (MALFORMED_FUNCTION_CALL). Call createFile for ONE single file at a time (e.g., src/pages/Home.tsx first) with strictly valid JSON-escaped strings (properly escape quotes as \\\", backslashes as \\\\, and newlines as \\n). Never bundle huge multi-file code blobs into one call."
+										reqPayload.Messages = append(reqPayload.Messages, chatMessage{
+											Role:    "system",
+											Content: &hintText,
+										})
+									}
+									if reBytes, mErr := json.Marshal(reqPayload); mErr == nil {
+										reqBodyBytes = reBytes
+										if c.logger != nil {
+											c.logger.Warnf("Model %s returned %s on attempt %d, retrying cleanly with createFile + temp=0", candidateModel, finishReason, malformedRetries)
+										}
+										continue
+									}
+								}
 								if c.logger != nil {
 									c.logger.Warnf("Model %s returned malformed function call (%s), failing over", candidateModel, finishReason)
 								}
@@ -824,6 +872,27 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 
 					// Automatic parameter negotiation on HTTP 400 / 422 for custom OpenAI-compatible gateways
 					if httpResp.StatusCode == 400 || httpResp.StatusCode == 422 {
+						// Treat per-key API key / billing errors returned with HTTP 400 as per-key quarantine + instant failover
+						if strings.Contains(lowerErr, "api_key_invalid") ||
+							strings.Contains(lowerErr, "api key not valid") ||
+							strings.Contains(lowerErr, "invalid api key") ||
+							strings.Contains(lowerErr, "prepayment") ||
+							strings.Contains(lowerErr, "credits are depleted") {
+							if activeKey != "" {
+								pool.MarkInvalid(c.poolScope, activeKey, keypool.DefaultInvalidDuration, time.Now())
+							}
+							if hasMultiKeyPool && keyStep < len(keysThisWave)-1 {
+								if c.logger != nil {
+									c.logger.Warnf("Key %s returned key/billing error (%d) on %s; quarantined 15m and failing over to next key", sel.Fingerprint, httpResp.StatusCode, candidateModel)
+								}
+								break
+							}
+							if !hasMultiKeyPool {
+								return nil, lastErr
+							}
+							break
+						}
+
 						mutated := false
 
 						if !visionUnsupported && hasMultipartUserImages(reqPayload.Messages) && isVisionUnsupportedError(lowerErr) {
@@ -976,14 +1045,14 @@ func (c *Client) Chat(ctx context.Context, messages []models.Message, tools []mo
 						break
 					}
 
-					// Fatal auth errors (401/403): quarantine THIS bad key and rotate immediately if more keys exist!
-					if httpResp.StatusCode == 401 || httpResp.StatusCode == 403 {
+					// Fatal auth or per-key billing/prepayment errors (401/402/403): quarantine THIS bad key and rotate immediately if more keys exist!
+					if httpResp.StatusCode == 401 || httpResp.StatusCode == 402 || httpResp.StatusCode == 403 {
 						if activeKey != "" {
 							pool.MarkInvalid(c.poolScope, activeKey, keypool.DefaultInvalidDuration, time.Now())
 						}
 						if hasMultiKeyPool && keyStep < len(keysThisWave)-1 {
 							if c.logger != nil {
-								c.logger.Warnf("Key %s rejected with HTTP %d on %s; quarantined 15m and failing over to next key", sel.Fingerprint, httpResp.StatusCode, candidateModel)
+								c.logger.Warnf("Key %s rejected/billing-depleted (HTTP %d) on %s; quarantined 15m and failing over to next key", sel.Fingerprint, httpResp.StatusCode, candidateModel)
 							}
 							break
 						}
@@ -1273,4 +1342,27 @@ func extractRetryDelay(headerVal string, bodyBytes []byte, attempt int) time.Dur
 		return time.Duration(backoffs[attempt]) * time.Second
 	}
 	return 10 * time.Second
+}
+
+// pruneWriteFilesIfCreateFileExists drops multi-file writeFiles when createFile is available
+// so malformed-function-call recovery writes one clean file at a time.
+func pruneWriteFilesIfCreateFileExists(tools []chatTool) []chatTool {
+	hasCreateFile := false
+	for _, t := range tools {
+		if t.Function.Name == "createFile" {
+			hasCreateFile = true
+			break
+		}
+	}
+	if !hasCreateFile {
+		return tools
+	}
+	filtered := make([]chatTool, 0, len(tools))
+	for _, t := range tools {
+		if t.Function.Name == "writeFiles" {
+			continue
+		}
+		filtered = append(filtered, t)
+	}
+	return filtered
 }
