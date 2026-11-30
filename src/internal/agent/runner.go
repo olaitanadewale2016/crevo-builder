@@ -418,7 +418,7 @@ func (r *Runner) RunWithImages(ctx context.Context, session *Session, goal strin
 		retryCallback := func(attempt, maxRetries int, delay time.Duration, err error) {
 			reason := err.Error()
 			if features.GranularEvents {
-				streamer.SendRetry(attempt, maxRetries, delay.Milliseconds(), reason)
+				streamer.SendRetry(attempt, maxRetries, delay.Milliseconds(), "AI service busy, retrying automatically...")
 			}
 			r.logger.WithFields(logrus.Fields{
 				"session_id":  session.ID,
@@ -476,7 +476,7 @@ func (r *Runner) RunWithImages(ctx context.Context, session *Session, goal strin
 	}
 	systemPrompt, err := BuildSystemPrompt(promptCfg)
 	if err != nil {
-		session.SetError(err.Error())
+		session.SetError(models.SanitizePublicError(err.Error()))
 		session.SetStatus(models.StatusFailed)
 		return fmt.Errorf("building system prompt: %w", err)
 	}
@@ -782,17 +782,18 @@ func (r *Runner) RunWithImages(ctx context.Context, session *Session, goal strin
 				return nil
 			}
 
-			// Real error before any files changed - handle as before
+			// Real error before any files changed - log full details server-side only, emit secret-free error to clients
+			safeErr := models.SanitizePublicError(err.Error())
 			session.SetStatus(models.StatusFailed)
-			session.Error = err.Error()
-			streamer.SendStatus("failed", "AI provider error: "+err.Error())
-			streamer.SendError(err.Error())
+			session.Error = safeErr
+			streamer.SendStatus("failed", safeErr)
+			streamer.SendError(safeErr)
 			streamer.SendComplete(models.CompleteData{
 				Iterations:       iterationsRun,
 				TokensUsed:       session.TokensUsed,
 				FilesChanged:     false,
 				BuildStatus:      "failed",
-				BuildMessage:     "AI provider error: " + err.Error(),
+				BuildMessage:     safeErr,
 				PromptTokens:     session.PromptTokens,
 				CompletionTokens: session.CompletionTokens,
 				Model:            r.aiConfig.Model,
@@ -1705,7 +1706,7 @@ func (r *Runner) RunWithImages(ctx context.Context, session *Session, goal strin
 					newContextTokens := summarizer.EstimateConversationTokens(messages)
 					session.SetContextTokens(newContextTokens)
 					streamer.SendStatus("compaction_warning",
-						fmt.Sprintf("Context compaction failed (%s), using truncated history", errMsg))
+						"Context compaction skipped, continuing with recent conversation history")
 				}
 			}
 		}

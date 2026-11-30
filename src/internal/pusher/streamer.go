@@ -114,9 +114,13 @@ func (s *PusherStreamer) sendSync(eventType string, data interface{}) {
 
 // SendStatus sends a status event to Pusher for real-time UI updates
 func (s *PusherStreamer) SendStatus(status, message string) {
+	safeMessage := message
+	if status == "failed" || status == "compaction_warning" {
+		safeMessage = models.SanitizePublicError(message)
+	}
 	s.send(models.EventStatus, models.StatusData{
 		Status:  status,
-		Message: message,
+		Message: safeMessage,
 	})
 }
 
@@ -165,15 +169,21 @@ func (s *PusherStreamer) SendMessage(content string) {
 
 // SendError sends an error event to Pusher synchronously.
 // Uses sendSync because error is a terminal event that must not be lost.
+// Always sanitizes the error so upstream URLs, secrets, and model details never reach browser clients.
 func (s *PusherStreamer) SendError(err string) {
 	s.sendSync(models.EventError, models.ErrorData{
-		Error: err,
+		Error: models.SanitizePublicError(err),
 	})
 }
 
 // SendComplete sends a complete event to Pusher synchronously.
 // Uses sendSync because complete is a terminal event that must not be lost.
+// Strips Model and sanitizes failed BuildMessage before broadcasting to browser clients.
 func (s *PusherStreamer) SendComplete(data models.CompleteData) {
+	data.Model = ""
+	if data.BuildStatus == "failed" && data.BuildMessage != "" {
+		data.BuildMessage = models.SanitizePublicError(data.BuildMessage)
+	}
 	data.Message = truncateForPusher(data.Message)
 	s.sendSync(models.EventComplete, data)
 }
@@ -186,13 +196,13 @@ func (s *PusherStreamer) SendIterationStart(iteration, maxIteration int) {
 	})
 }
 
-// SendRetry sends a retry event to Pusher
-func (s *PusherStreamer) SendRetry(attempt, maxRetries int, delayMs int64, reason string) {
+// SendRetry sends a retry event to Pusher without exposing raw upstream error strings
+func (s *PusherStreamer) SendRetry(attempt, maxRetries int, delayMs int64, _ string) {
 	s.send(models.EventRetry, models.RetryData{
 		Attempt:    attempt,
 		MaxRetries: maxRetries,
 		DelayMs:    delayMs,
-		Reason:     reason,
+		Reason:     "AI service busy, retrying automatically...",
 	})
 }
 
