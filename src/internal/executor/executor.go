@@ -157,6 +157,7 @@ func (e *Executor) ensureDependenciesInstalled(ctx context.Context) error {
 
 // Execute runs a tool by name with the given arguments, with timeout and retry logic
 func (e *Executor) Execute(ctx context.Context, toolName string, args map[string]interface{}) (*ToolResult, error) {
+	toolName = NormalizeToolName(toolName)
 	if e.logger != nil {
 		e.logger.WithFields(logrus.Fields{
 			"tool":    toolName,

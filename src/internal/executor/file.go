@@ -74,15 +74,33 @@ func (e *FileExecutor) ensureWorkspaceReady() error {
 	return os.MkdirAll(e.workspacePath, 0755)
 }
 
+func extractStringArg(args map[string]interface{}, keys ...string) (string, bool) {
+	for _, k := range keys {
+		if v, ok := args[k].(string); ok {
+			return v, true
+		}
+	}
+	return "", false
+}
+
 // CreateFile creates a new file with content
 func (e *FileExecutor) CreateFile(ctx context.Context, args map[string]interface{}) (*ToolResult, error) {
-	path, ok := args["path"].(string)
-	if !ok {
-		return nil, fmt.Errorf("path is required")
+	if filesRaw, hasFiles := args["files"].([]interface{}); hasFiles && len(filesRaw) > 0 {
+		return e.WriteFiles(ctx, args)
 	}
-	content, ok := args["content"].(string)
+	path, ok := extractStringArg(args, "path", "file_path", "filePath", "target")
+	if !ok || strings.TrimSpace(path) == "" {
+		return &ToolResult{
+			Success: false,
+			Content: "path is required",
+		}, nil
+	}
+	content, ok := extractStringArg(args, "content", "code", "contents", "file_content", "text")
 	if !ok {
-		return nil, fmt.Errorf("content is required")
+		return &ToolResult{
+			Success: false,
+			Content: "content is required",
+		}, nil
 	}
 
 	e.debug("CreateFile starting", "path", path, "content_size", len(content))
@@ -426,6 +444,10 @@ func (e *FileExecutor) EditFile(ctx context.Context, args map[string]interface{}
 func (e *FileExecutor) WriteFiles(ctx context.Context, args map[string]interface{}) (*ToolResult, error) {
 	filesRaw, ok := args["files"].([]interface{})
 	if !ok || len(filesRaw) == 0 {
+		// Tolerate single-file {path, content} passed directly to writeFiles
+		if singlePath, hasPath := extractStringArg(args, "path", "file_path", "filePath", "target"); hasPath && strings.TrimSpace(singlePath) != "" {
+			return e.CreateFile(ctx, args)
+		}
 		return &ToolResult{
 			Success: false,
 			Content: "files array is required and must contain at least one {path, content} object",
@@ -449,8 +471,8 @@ func (e *FileExecutor) WriteFiles(ctx context.Context, args map[string]interface
 			results = append(results, fmt.Sprintf("- [item %d] Error: expected object with path and content", idx))
 			continue
 		}
-		pathVal, pOK := m["path"].(string)
-		contentVal, cOK := m["content"].(string)
+		pathVal, pOK := extractStringArg(m, "path", "file_path", "filePath", "target")
+		contentVal, cOK := extractStringArg(m, "content", "code", "contents", "file_content", "text")
 		if !pOK || strings.TrimSpace(pathVal) == "" || !cOK {
 			failed++
 			results = append(results, fmt.Sprintf("- [item %d] Error: path and content strings are required", idx))

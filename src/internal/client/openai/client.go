@@ -327,7 +327,7 @@ func parseToolCallArguments(raw string) (map[string]interface{}, error) {
 func normalizeOpenAIImageMime(mimeType string) string {
 	clean := strings.TrimSpace(strings.ToLower(strings.Split(mimeType, ";")[0]))
 	switch clean {
-	case "image/jpg", "image/jpeg":
+	case "image/jpg", "image/jpeg", "image/jfif", "image/pjpeg":
 		return "image/jpeg"
 	case "image/png", "image/webp", "image/gif":
 		return clean

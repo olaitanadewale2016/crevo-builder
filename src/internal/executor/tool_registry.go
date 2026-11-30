@@ -1,8 +1,41 @@
 package executor
 
+import "strings"
+
 // Tool metadata for parallel execution decisions
 // Read-only tools can be executed in parallel safely
 // Write tools must be executed sequentially to prevent race conditions
+
+var toolNameAliases = map[string]string{
+	"create_file":               "createFile",
+	"write_file":                "writeFile",
+	"write_files":               "writeFiles",
+	"edit_file":                 "editFile",
+	"read_file":                 "readFile",
+	"read_files":                "readFiles",
+	"list_files":                "listFiles",
+	"search_files":              "searchFiles",
+	"batch_edit_files":          "batchEditFiles",
+	"delete_file":               "deleteFile",
+	"verify_build":              "verifyBuild",
+	"verify_integration":        "verifyIntegration",
+	"fetch_templates":           "fetchTemplates",
+	"get_template_info":         "getTemplateInfo",
+	"use_template":              "useTemplate",
+	"list_images":               "listImages",
+	"get_image_usage":           "getImageUsage",
+	"write_design_intelligence": "writeDesignIntelligence",
+	"update_site_memory":        "updateSiteMemory",
+}
+
+// NormalizeToolName canonicalizes snake_case LLM tool name hallucinations to registered camelCase names.
+func NormalizeToolName(toolName string) string {
+	clean := strings.TrimSpace(toolName)
+	if mapped, ok := toolNameAliases[strings.ToLower(clean)]; ok {
+		return mapped
+	}
+	return clean
+}
 
 // readOnlyTools maps tool names to their read-only status
 // Read-only tools: safe to run in parallel (no file system mutations)
@@ -39,7 +72,7 @@ var readOnlyTools = map[string]bool{
 
 // IsReadOnly returns true if the tool is safe to run in parallel
 func IsReadOnly(toolName string) bool {
-	return readOnlyTools[toolName]
+	return readOnlyTools[NormalizeToolName(toolName)]
 }
 
 // IsReadOnlyTool is an alias for IsReadOnly
@@ -50,13 +83,14 @@ func IsReadOnlyTool(toolName string) bool {
 // IsWriteTool returns true if the tool is a direct file write operation (create/edit/delete).
 // Used only in tests. For file change tracking (build triggers), use IsFileModifying instead.
 func IsWriteTool(toolName string) bool {
-	return toolName == "createFile" || toolName == "writeFile" || toolName == "writeFiles" || toolName == "editFile" || toolName == "deleteFile"
+	n := NormalizeToolName(toolName)
+	return n == "createFile" || n == "writeFile" || n == "writeFiles" || n == "editFile" || n == "deleteFile"
 }
 
 // IsFileModifying returns true if the tool creates, edits, deletes, or extracts files.
 // Used by Execute() to track whether a workspace file was mutated.
 func IsFileModifying(toolName string) bool {
-	switch toolName {
+	switch NormalizeToolName(toolName) {
 	case "createFile", "writeFile", "writeFiles", "editFile", "batchEditFiles", "deleteFile", "useTemplate",
 		"writeDesignIntelligence", "updateSiteMemory", "generateAEO":
 		return true
@@ -68,7 +102,7 @@ func IsFileModifying(toolName string) bool {
 // IsCodeModifying returns true ONLY when the tool directly creates, edits, or deletes website source/asset files
 // (excluding metadata-only tools like updateSiteMemory, writeDesignIntelligence, useTemplate, and generateAEO).
 func IsCodeModifying(toolName string, args map[string]interface{}) bool {
-	switch toolName {
+	switch NormalizeToolName(toolName) {
 	case "createFile", "writeFile", "editFile", "deleteFile":
 		if pathVal, ok := args["path"].(string); ok {
 			p := pathVal

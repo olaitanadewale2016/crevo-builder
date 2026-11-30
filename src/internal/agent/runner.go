@@ -285,9 +285,9 @@ func getToolRecoveryGuidance(toolName string) string {
 func normalizeRasterImageMime(mimeType string) string {
 	clean := strings.TrimSpace(strings.ToLower(strings.Split(mimeType, ";")[0]))
 	switch clean {
-	case "image/jpg":
+	case "image/jpg", "image/jpeg", "image/jfif", "image/pjpeg":
 		return "image/jpeg"
-	case "image/jpeg", "image/png", "image/webp", "image/gif":
+	case "image/png", "image/webp", "image/gif":
 		return clean
 	default:
 		return ""
@@ -314,8 +314,8 @@ func prepareImageAttachments(ctx context.Context, raw []models.ImageAttachment, 
 		return nil
 	}
 	const maxImages = 6
-	const maxBytes = 4 * 1024 * 1024
-	httpClient := &http.Client{Timeout: 10 * time.Second}
+	const maxBytes = 7 * 1024 * 1024
+	httpClient := &http.Client{Timeout: 15 * time.Second}
 
 	result := make([]models.ImageAttachment, 0, len(raw))
 	for _, img := range raw {
@@ -328,7 +328,7 @@ func prepareImageAttachments(ctx context.Context, raw []models.ImageAttachment, 
 		}
 		dataB64 := strings.TrimSpace(img.DataBase64)
 		if dataB64 == "" && isPublicRemoteHTTPURL(img.URL) {
-			reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, img.URL, nil)
 			if reqErr == nil {
 				req.Header.Set("User-Agent", models.HTTPUserAgent)
@@ -902,8 +902,8 @@ func (r *Runner) RunWithImages(ctx context.Context, session *Session, goal strin
 
 			// Only stream intermediate progress messages while tool calls are still in progress;
 			// final responses (len(ToolCalls)==0) are sent ONCE after verifyBuild passes so we never
-			// emit premature messages (or leak "calling verifyBuild") before preview is compiled.
-			if len(response.ToolCalls) > 0 && len(response.Content) > 100 && !strings.Contains(strings.ToLower(response.Content), "verifybuild") {
+			// emit premature messages (or leak internal tool-apology chatter / "calling verifyBuild") before preview is compiled.
+			if len(response.ToolCalls) > 0 && len(response.Content) > 100 && !isInternalToolChatter(response.Content) {
 				streamer.SendMessage(response.Content)
 			}
 
@@ -1111,6 +1111,7 @@ func (r *Runner) RunWithImages(ctx context.Context, session *Session, goal strin
 		sessionToolResults := make(map[string]executor.ToolResult)
 
 		for _, toolCall := range response.ToolCalls {
+			toolCall.Name = executor.NormalizeToolName(toolCall.Name)
 			// Handle getProjectCapabilities specially (needs session access)
 			if toolCall.Name == "getProjectCapabilities" {
 				caps := session.GetProjectCapabilities()
@@ -1986,10 +1987,11 @@ func loadDesignIntelligence(workspacePath string) string {
 }
 
 func getActionDescription(toolName string, args map[string]interface{}) (action, target, category string) {
+	toolName = executor.NormalizeToolName(toolName)
 	path, _ := args["path"].(string)
 
 	switch toolName {
-	case "createFile":
+	case "createFile", "writeFile":
 		return randomPhrase(createPhrases), path, "creating"
 	case "writeFiles":
 		if filesRaw, ok := args["files"].([]interface{}); ok && len(filesRaw) > 0 {
@@ -1998,6 +2000,14 @@ func getActionDescription(toolName string, args map[string]interface{}) (action,
 		return randomPhrase(createPhrases), "website files", "creating"
 	case "editFile":
 		return randomPhrase(editPhrases), path, "editing"
+	case "batchEditFiles":
+		return randomPhrase(editPhrases), "matching files", "editing"
+	case "deleteFile":
+		return "Removing", path, "editing"
+	case "getFileInfo":
+		return randomPhrase(readPhrases), path, "reading"
+	case "diffPreview":
+		return "Previewing changes in", path, "reading"
 	case "readFile":
 		return randomPhrase(readPhrases), path, "reading"
 	case "readFiles":
@@ -2158,4 +2168,32 @@ func isLegitimateClarifyingOrChatReply(goal, content string, hasPriorAssistantTu
 
 	// Accept genuine clarifying / backend-choice questions
 	return strings.Contains(trimmed, "?")
+}
+
+// isInternalToolChatter filters intermediate agent self-corrections, apologies,
+// or internal tool narration so they never clutter the user's chat timeline.
+func isInternalToolChatter(content string) bool {
+	lower := strings.ToLower(strings.TrimSpace(content))
+	if lower == "" {
+		return true
+	}
+	chatterSignals := []string{
+		"verifybuild",
+		"writefiles",
+		"createfile",
+		"editfile",
+		"apologize for the error",
+		"mistake in the tool call",
+		"error in the tool call",
+		"corrected call",
+		"corrected `writefiles`",
+		"corrected `createfile`",
+		"system recovery:",
+	}
+	for _, sig := range chatterSignals {
+		if strings.Contains(lower, sig) {
+			return true
+		}
+	}
+	return strings.Contains(content, "```")
 }
